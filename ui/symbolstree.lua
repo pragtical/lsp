@@ -7,9 +7,11 @@
 local core = require "core"
 local common = require "core.common"
 local command = require "core.command"
+local config = require "core.config"
 local keymap = require "core.keymap"
 local style = require "core.style"
 local util = require "plugins.lsp.util"
+local symbols = require "plugins.lsp.symbols"
 local DocView = require "core.docview"
 local Widget = require "widget"
 local TextBox = require "widget.textbox"
@@ -18,52 +20,10 @@ local SelectBox = require "widget.selectbox"
 
 local Lsp = nil
 
----@class lsp.ui.symbolstree.itemdata
----@field range lsp.protocol.Range
----@field type lsp.protocol.SymbolKind | -1
----@field uri? lsp.protocol.DocumentUri
-
--- UI-only kind; zero is reserved for the All filter.
-local UNKNOWN_SYMBOL_KIND = -1
-
-local SYMBOLS_KIND_ICONS = {
-  [UNKNOWN_SYMBOL_KIND] = { name = "Unknown", icon = '' }, -- U+F128
-  { name = "File",          color = "string",   icon = '' }, -- U+F718
-  { name = "Module",        color = "literal",  icon = '' }, -- U+F487
-  { name = "Namespace",     color = "literal",  icon = '' }, -- U+EA8B
-  { name = "Package",       color = "literal",  icon = '' }, -- U+F487
-  { name = "Class",         color = "literal",  icon = 'ﴯ' }, -- U+FD2F
-  { name = "Method",        color = "function", icon = '' }, -- U+F6A6
-  { name = "Property",      color = "keyword2", icon = 'ﰠ' }, -- U+FC20
-  { name = "Field",         color = "keyword2", icon = 'ﰠ' }, -- U+FC20
-  { name = "Constructor",   color = "literal",  icon = '' }, -- U+F423
-  { name = "Enum",          color = "keyword2", icon = '' }, -- U+F15D
-  { name = "Interface",     color = "literal",  icon = '' }, -- U+F0E8
-  { name = "Function",      color = "function", icon = '' }, -- U+F794
-  { name = "Variable",      color = "keyword2", icon = '' }, -- U+F52A
-  { name = "Constant",      color = "number",   icon = '' }, -- U+F8FE
-  { name = "String",        color = "string",   icon = '' }, -- U+F77E
-  { name = "Number",        color = "number",   icon = '' }, -- U+F89F
-  { name = "Boolean",       color = "number",   icon = '' }, -- U+F694
-  { name = "Array",         color = "keyword2", icon = 'פּ' }, -- U+FB44
-  { name = "Object",        color = "keyword2", icon = '' }, -- U+F0E8
-  { name = "Key",           color = "string",   icon = '' }, -- U+F80A
-  { name = "Null",          color = "number",   icon = '' }, -- U+EB66
-  { name = "EnumMember",    color = "number",   icon = '' }, -- U+F15D
-  { name = "Struct",        color = "keyword2", icon = 'פּ' }, -- U+FB44
-  { name = "Event",         color = "keyword",  icon = '' }, -- U+F0E7
-  { name = "Operator",      color = "operator", icon = '' }, -- U+F694
-  { name = "TypeParameter", color = "literal",  icon = '' }  -- U+EA92
-}
-
----@param kind any
----@return lsp.protocol.SymbolKind | -1
-local function get_symbol_kind(kind)
-  return SYMBOLS_KIND_ICONS[kind] and kind or UNKNOWN_SYMBOL_KIND
-end
-
 ---@class lsp.ui.symbolstree : widget
 ---@field current_doc? core.doc
+---@field current_docview? core.docview
+---@field source_results? lsp.protocol.DocumentSymbol[] | lsp.protocol.SymbolInformation[]
 ---@field last_change_id? integer
 ---@field kinds table<string, integer>
 ---@field filter_kind integer
@@ -71,6 +31,8 @@ end
 ---@field tree widget.treelist
 ---@field textbox widget.textbox
 ---@field selectbox widget.selectbox
+---@field order "document" | "name" | "fuzzy"
+---@field expand_all boolean
 ---@overload fun():lsp.ui.symbolstree
 local SymbolsTree = Widget:extend()
 
@@ -89,6 +51,8 @@ function SymbolsTree:new()
   self.kinds = {}
   self.filter_kind = 0
   self.filter_text = ""
+  self.order = config.plugins.lsp.symbols_order or "document"
+  self.expand_all = config.plugins.lsp.symbolstree_expand_all == true
 
   self.border.width = 0
   self:set_size(200)
@@ -111,7 +75,7 @@ function SymbolsTree:new()
   function self.tree:get_item_icon(item, active, hovered)
     local character = item.icon
     local font = self.icon_font or style.icon_font
-    local kind = SYMBOLS_KIND_ICONS[get_symbol_kind(item.data and item.data.type)]
+    local kind = symbols.get_kind(item.data and item.data.type)
     local color = style.syntax[kind.color] or style.text
     if active or hovered then
       color = common.lighten_color(color, 40)
@@ -140,18 +104,15 @@ end
 local function apply_filter(self)
   local filter_text = self.filter_text
   local filter_kind = self.filter_kind
+  if self.tree.items[1] and not self.tree.items[1].data then return end
+  symbols.order(self.tree.items, self.order, filter_text, filter_kind)
   if filter_kind == 0 and filter_text == "" then
     self.tree:filter()
-    return
+  else
+    self.tree:filter(function(_, item) return item.matched end)
   end
-
-  self.tree:filter(function(_, item)
-    local kind_matches = filter_kind == 0
-      or (item.data and item.data.type == filter_kind)
-    local text_matches = filter_text == ""
-      or system.fuzzy_match(item.label or item.name, filter_text, false)
-    return kind_matches and text_matches
-  end)
+  -- The iterator updates the line count needed for keyboard scrolling.
+  for _ in self.tree:each_item() do end
 end
 
 ---Get currently selected view if it is a docview with a valid file.
@@ -162,6 +123,9 @@ function SymbolsTree:get_active_doc()
   if getmetatable(av) == DocView and av.doc and av.doc.abs_filename then
     return av.doc, av
   end
+  if self:focused_control() and self.current_doc
+    and #core.get_views_referencing_doc(self.current_doc) > 0
+  then return self.current_doc, self.current_docview end
   return nil, av
 end
 
@@ -209,134 +173,28 @@ local function add_select_kinds(self)
   sync_selectbox_selection(self)
 end
 
----@param items widget.treelist.item[]
----@param target widget.treelist.item
----@return boolean removed
-local function remove_item(items, target)
-  for index, item in ipairs(items) do
-    if item == target then
-      table.remove(items, index)
-      return true
-    elseif item.childs and remove_item(item.childs, target) then
-      return true
-    end
-  end
-  return false
-end
-
----@param item widget.treelist.item
----@param name string
----@param matches widget.treelist.item[]
-local function collect_named_items(item, name, matches)
-  if item.name == name then
-    table.insert(matches, item)
-  end
-  if item.childs then
-    for _, child in ipairs(item.childs) do
-      collect_named_items(child, name, matches)
-    end
-  end
-end
-
----@param self lsp.ui.symbolstree
----@param items widget.treelist.item[]
----@param container_name string
----@return widget.treelist.item?
-local function find_container(self, items, container_name)
-  if container_name:find(">", 1, true) then
-    return self.tree:query_item(container_name, items)
-  end
-
-  local matches = {}
-  for _, item in ipairs(items) do
-    collect_named_items(item, container_name, matches)
-    if #matches > 1 then
-      return nil
-    end
-  end
-  return matches[1]
-end
-
----@param self lsp.ui.symbolstree
----@param result lsp.protocol.DocumentSymbol | lsp.protocol.SymbolInformation
----@param top_level? boolean
----@param total_results? integer
----@return widget.treelist.item
-local function create_symbol_item(self, result, top_level, total_results)
-  local kind_id = get_symbol_kind(result.kind)
-  local kind = SYMBOLS_KIND_ICONS[kind_id]
-  local childs = result.children and self:add_results(result.children) or nil
-
-  self.kinds[kind.name] = kind_id
-
-  ---@type widget.treelist.item
-  local item = {
-    name = result.name,
-    label = result.name
-  }
-
-  item.icon = kind.icon
-  if childs and #childs > 0 then
-    item.childs = childs
-  end
-
-  if top_level and total_results and total_results <= 2 then
-    item.expanded = true
-  end
-
-  ---@type lsp.ui.symbolstree.itemdata
-  item.data = {
-    range = result.selectionRange or result.location.range,
-    type = kind_id,
-  }
-  if result.uri then
-    item.data.uri = result.uri
-  elseif result.location and result.location.uri then
-    item.data.uri = result.location.uri
-  end
-
-  item.tooltip = kind.name
-
-  return item
-end
-
 ---Build tree items from document symbols.
 ---@param results lsp.protocol.DocumentSymbol[] | lsp.protocol.SymbolInformation[]
 ---@param top_level? boolean
----@return widget.treelist.item[]
+---@return lsp.symbols.item[]
 function SymbolsTree:add_results(results, top_level)
-  ---@type widget.treelist.item[]
-  local items = {}
-  local symbol_items = {}
-
-  for i=1, #results do
-    local result = results[i]
-    local item = create_symbol_item(self, result, top_level, #results)
-    table.insert(items, item)
-    table.insert(symbol_items, {
-      result = result,
-      item = item
-    })
+  local items = symbols.build(results)
+  for _, item in ipairs(symbols.flatten(items)) do
+    self.kinds[item.tooltip] = item.data.type
+    if self.expand_all then item.expanded = true end
   end
-
-  for _, symbol_item in ipairs(symbol_items) do
-    local result = symbol_item.result
-    if result.containerName then
-      local item = symbol_item.item
-      local container = find_container(self, items, result.containerName)
-      if container and container ~= item then
-        remove_item(items, item)
-        container.childs = container.childs or {}
-        table.insert(container.childs, item)
-      end
-    end
+  if top_level and #results <= 2 then
+    for _, item in ipairs(items) do item.expanded = true end
   end
-
   return items
 end
 
 ---@param results? lsp.protocol.DocumentSymbol[] | lsp.protocol.SymbolInformation[]
 function SymbolsTree:set_results(results)
+  local selected = self.tree.selected_item and self.tree.selected_item.source
+  self.source_results = results
+  self.order = config.plugins.lsp.symbols_order or "document"
+  self.expand_all = config.plugins.lsp.symbolstree_expand_all == true
   self.kinds = {}
 
   if not results or #results == 0 then
@@ -348,9 +206,21 @@ function SymbolsTree:set_results(results)
 
   self.tree.items = self:add_results(results, true)
   self.tree.selected_item = nil
+  if selected then
+    for _, item in ipairs(symbols.flatten(self.tree.items)) do
+      if item.source == selected then self.tree.selected_item = item; break end
+    end
+  end
   add_select_kinds(self)
   self:set_filter(self.filter_kind)
   self.symbols_loaded = #self.tree.items > 0
+  if self:focused_control() == 1 then self:select_symbol(0) end
+end
+
+---Apply changed ordering/expansion settings without changing the active control.
+function SymbolsTree:refresh_settings()
+  self:set_results(self.source_results)
+  core.redraw = true
 end
 
 ---@param kind integer?
@@ -372,6 +242,8 @@ function SymbolsTree:clear_current_doc(doc_check)
     if doc_check ~= active_doc then return end
   end
   self.current_doc = nil
+  self.current_docview = nil
+  self.source_results = nil
   self.last_change_id = nil
 end
 
@@ -396,11 +268,115 @@ function SymbolsTree:set_auto_hide(enable)
   end
 end
 
+---Identify keyboard focus within this panel, including its detached dropdown.
+---@return integer? control 1: symbol rows, 2: text filter, 3: kind selector
+function SymbolsTree:focused_control()
+  local view = core.active_view
+  if view == self or view == self.tree then return 1 end
+  if view == self.textbox.textview then return 2 end
+  if view == self.selectbox or view == self.selectbox.list
+    or view == self.selectbox.list_container
+  then return 3 end
+end
+
+---Move the selected row and keep it visible; zero reveals the current/first row.
+---@param direction integer
+function SymbolsTree:select_symbol(direction)
+  local item, _, y = self.tree:get_item(self.tree.selected_item, direction)
+  if item and item.data then self.tree:set_selection(item, y) end
+  core.redraw = true
+end
+
+---Close the kind popup without applying its highlighted, uncommitted option.
+function SymbolsTree:close_kinds()
+  self.selectbox.list_container:hide()
+  self.selectbox.list:set_selected(self.selectbox:get_selected() + 1)
+end
+
+---Focus one of this panel's controls without resetting its contents or selection.
+---@param control integer
+function SymbolsTree:focus_control(control)
+  self:close_kinds()
+  self:swap_active_child()
+  if control == 1 then
+    core.set_active_view(self)
+    self:select_symbol(0)
+  else
+    self:swap_active_child(control == 2 and self.textbox or self.selectbox)
+  end
+  core.redraw = true
+end
+
+---Cycle through symbol rows, text filtering, and kind filtering.
+---@param direction integer
+function SymbolsTree:cycle_focus(direction)
+  self:focus_control(((self:focused_control() or 1) - 1 + direction) % 3 + 1)
+end
+
+---Show and focus this panel while retaining the source editor document.
+function SymbolsTree:focus()
+  local doc, view = self:get_active_doc()
+  if not doc or not doc.lsp_open then return end
+  self.current_docview = view
+  self:show()
+  self:update_symbols()
+  self:focus_control(1)
+end
+
+---Return to the source document without navigating or changing panel contents.
+function SymbolsTree:unfocus()
+  self:close_kinds()
+  self:swap_active_child()
+  if self.current_docview then
+    local node = core.root_view.root_node:get_node_for_view(self.current_docview)
+    if node then node:set_active_view(self.current_docview) end
+  end
+end
+
+---Open the existing kind popup, or commit its currently highlighted option.
+function SymbolsTree:choose_kind()
+  local selector = self.selectbox
+  if selector.list_container.visible then
+    local row = selector.list:get_selected()
+    if row and row > 1 then
+      selector.list:on_row_click(row, selector.list:get_row_data(row))
+    end
+    core.set_active_view(selector)
+  elseif #selector.list.rows > 1 then
+    self:focus_control(3)
+    selector:on_click("left", selector.position.x, selector.position.y)
+    selector.list:set_selected(math.max(2, selector:get_selected() + 1))
+  end
+  core.redraw = true
+end
+
+---Highlight a kind option without applying it, skipping the heading row.
+---@param direction integer
+function SymbolsTree:move_kind(direction)
+  local list = self.selectbox.list
+  local row = common.clamp((list:get_selected() or 2) + direction, 2, #list.rows)
+  list:set_selected(row)
+  local bounds = list.rows[row]
+  local top = list.scroll.to.y
+  if bounds.y < top then top = bounds.y
+  elseif bounds.y + bounds.h > top + list.size.y then top = bounds.y + bounds.h - list.size.y end
+  list.scroll.to.y = common.clamp(top, 0, math.max(0, list:get_scrollable_size() - list.size.y))
+  list.scroll.y = list.scroll.to.y
+  list:set_visible_rows()
+  core.redraw = true
+end
+
 ---Jumps to the symbol associated to current or given item.
 ---@param item? widget.treelist.item
 function SymbolsTree:goto_symbol(item)
   item = item or self.tree.selected_item
   if not item or not item.data then return end
+  if item.data.uri then
+    if not Lsp then Lsp = require "plugins.lsp" end
+    Lsp.goto_location({ uri = item.data.uri, range = item.data.range })
+    return
+  end
+  if not self.current_doc then return end
   local line1, col1 = util.toselection(item.data.range, self.current_doc)
 
   core.try(function()
@@ -416,7 +392,7 @@ end
 ---Update the tree items each time a different docview is focused or
 ---currently focused related doc is edited.
 function SymbolsTree:update_symbols()
-  local doc = self:get_active_doc()
+  local doc, view = self:get_active_doc()
 
   if not doc or not doc.lsp_open then
     -- prevent removing symbols for every focused view (eg: TreeView, SearchUI, etc...)
@@ -443,10 +419,9 @@ function SymbolsTree:update_symbols()
       end
     end
     return
-  elseif self.fetching_docs[doc.abs_filename] then
-    return
   end
 
+  self.current_docview = view
   if doc ~= self.current_doc or doc:get_change_id() ~= self.last_change_id then
     if doc ~= self.current_doc and doc.lsp_symbols then
       self.current_doc = doc
@@ -455,6 +430,8 @@ function SymbolsTree:update_symbols()
       return
     end
     if self.current_doc ~= doc and not doc.lsp_symbols then
+      self.source_results = nil
+      self.symbols_loaded = false
       self.tree.items = {
         {name = "loading", label = "Loading..."}
       }
@@ -467,6 +444,8 @@ function SymbolsTree:update_symbols()
     return
   end
 
+  if self.fetching_docs[doc.abs_filename] then return end
+
   if not Lsp then Lsp = require "plugins.lsp" end
 
   self.fetching_docs[doc.abs_filename] = true
@@ -478,6 +457,11 @@ function SymbolsTree:update_symbols()
       last_change_id = doc:get_change_id()
       coroutine.yield(1)
     end
+    if self.current_doc ~= doc or #core.get_views_referencing_doc(doc) == 0 then
+      self.fetching_docs[doc.abs_filename] = nil
+      return
+    end
+    self.last_change_id = last_change_id
     local pushed = false
     for _, name in pairs(Lsp.get_active_servers(doc.filename, true)) do
       local server = Lsp.servers_running[name]
@@ -490,13 +474,21 @@ function SymbolsTree:update_symbols()
             }
           },
           callback = function(server, response)
+            self.fetching_docs[doc.abs_filename] = nil
+            if doc:get_change_id() ~= last_change_id then
+              if self.current_doc == doc then self.last_change_id = nil end
+              if core.request_update then core.request_update() end
+              return
+            end
+            if #core.get_views_referencing_doc(doc) == 0 then return end
             local active_doc = self:get_active_doc()
-            if response.result and response.result and #response.result > 0 then
+            if response.result and #response.result > 0 then
               if doc == active_doc then
                 self:set_results(response.result)
               end
               doc.lsp_symbols = response.result
             elseif doc == active_doc then
+              self.source_results = nil
               self.tree.items = {
                 {name = "no-symbols", label = "No Symbols Found"}
               }
@@ -504,7 +496,6 @@ function SymbolsTree:update_symbols()
               reset_selectbox(self)
               self.symbols_loaded = false
             end
-            self.fetching_docs[doc.abs_filename] = nil
             if doc == active_doc then core.redraw = true end
           end,
           on_expired = function()
@@ -526,6 +517,10 @@ function SymbolsTree:update_symbols()
 end
 
 function SymbolsTree:update()
+  if self.order ~= (config.plugins.lsp.symbols_order or "document")
+    or self.expand_all ~= (config.plugins.lsp.symbolstree_expand_all == true)
+  then self:refresh_settings() end
+  self.selectbox.border.color = self:focused_control() == 3 and style.caret or nil
   self.textbox:set_size(self:get_width() - self.textbox.border.width * 2)
   self.selectbox:set_size(self:get_width() - self.selectbox.border.width * 2)
   self.textbox:update_size_position()
@@ -548,13 +543,37 @@ end
 --
 -- Register commands and Key bindings for the SymbolsTree widget
 --
-command.add(SymbolsTree, {
+local function focused_panel()
+  local view = core.active_view
+  while view do
+    if view:extends(SymbolsTree) then return true, view end
+    view = view.parent or (view.floating_options and view.floating_options.owner)
+  end
+  return false
+end
+
+local function focused_rows()
+  local found, view = focused_panel()
+  return found and view:focused_control() == 1, view
+end
+
+local function focused_kinds()
+  local found, view = focused_panel()
+  return found and view:focused_control() == 3, view
+end
+
+local function open_kinds()
+  local found, view = focused_kinds()
+  return found and view.selectbox.list_container.visible, view
+end
+
+command.add(focused_rows, {
   ["lsp-symbols-tree:select-previous"] = function(view)
-    view.tree:select_prev()
+    view:select_symbol(-1)
   end,
 
   ["lsp-symbols-tree:select-next"] = function(view)
-    view.tree:select_next()
+    view:select_symbol(1)
   end,
 
   ["lsp-symbols-tree:toggle-expand"] = function(view)
@@ -566,12 +585,35 @@ command.add(SymbolsTree, {
   end
 })
 
+command.add(focused_panel, {
+  ["lsp-symbols-tree:unfocus"] = function(view) view:unfocus() end,
+  ["lsp-symbols-tree:focus-next-control"] = function(view) view:cycle_focus(1) end,
+  ["lsp-symbols-tree:focus-previous-control"] = function(view) view:cycle_focus(-1) end
+})
+
+command.add(focused_kinds, {
+  ["lsp-symbols-tree:choose-kind"] = function(view) view:choose_kind() end
+})
+
+command.add(open_kinds, {
+  ["lsp-symbols-tree:next-kind"] = function(view) view:move_kind(1) end,
+  ["lsp-symbols-tree:previous-kind"] = function(view) view:move_kind(-1) end,
+  ["lsp-symbols-tree:cancel-kind"] = function(view)
+    view:close_kinds()
+    core.set_active_view(view.selectbox)
+  end
+})
+
 keymap.add {
-  ["up"]                 = "lsp-symbols-tree:select-previous",
-  ["down"]               = "lsp-symbols-tree:select-next",
+  ["tab"]                = "lsp-symbols-tree:focus-next-control",
+  ["shift+tab"]          = "lsp-symbols-tree:focus-previous-control",
+  ["up"]                 = { "lsp-symbols-tree:previous-kind", "lsp-symbols-tree:select-previous" },
+  ["down"]               = { "lsp-symbols-tree:next-kind", "lsp-symbols-tree:select-next" },
   ["left"]               = "lsp-symbols-tree:toggle-expand",
   ["right"]              = "lsp-symbols-tree:toggle-expand",
-  ["return"]             = "lsp-symbols-tree:open-selected"
+  ["return"]             = { "lsp-symbols-tree:choose-kind", "lsp-symbols-tree:open-selected" },
+  ["space"]              = "lsp-symbols-tree:choose-kind",
+  ["escape"]             = { "lsp-symbols-tree:cancel-kind", "lsp-symbols-tree:unfocus" }
 }
 
 

@@ -30,6 +30,7 @@ local contextmenu
 
 local json = require "plugins.lsp.json"
 local util = require "plugins.lsp.util"
+local symbols = require "plugins.lsp.symbols"
 local listbox = require "plugins.lsp.listbox"
 local protocol = require "plugins.lsp.protocol"
 local diagnostics = require "plugins.lsp.diagnostics"
@@ -122,6 +123,10 @@ local start_server_polling
 ---@field checks_per_second number
 ---Determines the default visibility of the symbols tree.
 ---@field symbolstree_visibility "show" | "hide" | "auto"
+---Ordering shared by the document symbol picker and symbols tree.
+---@field symbols_order "document" | "name" | "fuzzy"
+---Expand all symbols tree branches whenever results are rebuilt.
+---@field symbolstree_expand_all boolean
 ---Request a document format after a save.
 ---@field request_format_on_save bool
 config.plugins.lsp = common.merge({
@@ -142,6 +147,8 @@ config.plugins.lsp = common.merge({
   autostart_server = true,
   symbolstree_visibility = "auto",
   symbolstree_width = 300 * SCALE,
+  symbols_order = "document",
+  symbolstree_expand_all = false,
   request_format_on_save = false,
   -- The config specification used by the settings gui
   config_spec = {
@@ -259,6 +266,27 @@ config.plugins.lsp = common.merge({
       min = 10,
       max = 100,
       step = 1
+    },
+    {
+      label = "Symbol Ordering",
+      description = "Ordering shared by the document symbol picker and symbols tree.",
+      path = "symbols_order",
+      type = "selection",
+      default = "document",
+      values = {
+        { "Document", "document" },
+        { "Name", "name" },
+        { "Fuzzy", "fuzzy" }
+      },
+      on_apply = function() lsp.symbols_tree:refresh_settings() end
+    },
+    {
+      label = "Expand All Symbols By Default",
+      description = "Expand all symbols tree branches when results are rebuilt.",
+      path = "symbolstree_expand_all",
+      type = "TOGGLE",
+      default = false,
+      on_apply = function() lsp.symbols_tree:refresh_settings() end
     },
     {
       label = "Symbols Tree Visibility",
@@ -526,52 +554,6 @@ end
 local function has_code_action_diagnostics(doc, line1, col1, line2, col2)
   local request_params = get_buffer_range_params(doc, line1, col1, line2, col2)
   return #get_code_action_diagnostics(doc, request_params.range) > 0
-end
-
----Recursive function to generate a list of symbols ready
----to use for the lsp.request_document_symbols() action.
----@param list lsp.plugin.symbollist
----@param parent? string
-local function get_symbol_lists(list, parent)
-  local symbols = {}
-  local symbol_names = {}
-  parent = parent or ""
-  parent = #parent > 0 and (parent .. "/") or parent
-
-  for _, symbol in pairs(list) do
-    -- Include symbol kind to be able to filter by it
-    local symbol_name = parent
-      .. symbol.name
-      .. "||" .. Server.get_symbol_kind(symbol.kind)
-
-    table.insert(symbol_names, symbol_name)
-
-    symbols[symbol_name] = { kind = symbol.kind }
-
-    if symbol.location then
-      symbols[symbol_name].location = symbol.location
-    else
-      if symbol.range then
-        symbols[symbol_name].range = symbol.range
-      end
-      if symbol.uri then
-        symbols[symbol_name].uri = symbol.uri
-      end
-    end
-
-    if symbol.children and #symbol.children > 0 then
-      local child_symbols, child_names = get_symbol_lists(
-        symbol.children, parent .. symbol.name
-      )
-
-      for _, name in pairs(child_names) do
-        table.insert(symbol_names, name)
-        symbols[name] = child_symbols[name]
-      end
-    end
-  end
-
-  return symbols, symbol_names
 end
 
 local function log(server, message, ...)
@@ -2356,6 +2338,7 @@ function lsp.request_document_symbols(doc)
     local server = lsp.servers_running[name]
     if server.capabilities.documentSymbolProvider then
       log(server, "Retrieving document symbols...")
+      local change_id = doc:get_change_id()
       server:push_request('textDocument/documentSymbol', {
         params = {
           textDocument = {
@@ -2363,35 +2346,57 @@ function lsp.request_document_symbols(doc)
           }
         },
         callback = function(server, response)
-          if response.result and response.result and #response.result > 0 then
+          if doc:get_change_id() ~= change_id
+            or #core.get_views_referencing_doc(doc) == 0
+          then return end
+          if response.result and #response.result > 0 then
             ---@cast response.result lsp.plugin.symbollist
-            local symbols, symbol_names = get_symbol_lists(response.result)
+            local items = symbols.build(response.result)
+            local picker = core.command_view
+            local reset_selection = false
             core.command_view:enter("Find Symbol", {
+              typeahead = false,
               submit = function(text, item)
                 if item then
-                  local symbol = symbols[item.name]
-                  -- The lsp may return a location object with range
-                  -- and uri inside of it or just range as part of
-                  -- the symbol it self.
-                  symbol = symbol.location and symbol.location or symbol
-                  if not symbol.uri then
-                    local line1, col1 = util.toselection(symbol.range, doc)
+                  local data = item.symbol.data
+                  if not data.uri then
+                    local line1, col1 = util.toselection(data.range, doc)
                     doc:set_selection(line1, col1, line1, col1)
                   else
-                    lsp.goto_location(symbol)
+                    lsp.goto_location({ uri = data.uri, range = data.range })
                   end
                 end
               end,
               suggest = function(text)
-                local res = common.fuzzy_match(symbol_names, text)
-                for i, name in ipairs(res) do
-                  res[i] = {
-                    text = util.split(name, "||")[1],
-                    info = Server.get_symbol_kind(symbols[name].kind),
-                    name = name
-                  }
+                symbols.order(items, config.plugins.lsp.symbols_order, text)
+                local flat = symbols.flatten(items, true)
+                local res = {}
+                -- Bottom prompts draw their input-order results from bottom to top.
+                local bottom = not picker.display_position or picker.display_position == "bottom"
+                for i = 1, #flat do
+                  local item = flat[bottom and #flat - i + 1 or i]
+                  res[i] = { text = item.path, info = item.tooltip, symbol = item }
                 end
+                reset_selection = true
                 return res
+              end,
+              on_select = function()
+                if reset_selection then
+                  reset_selection = false
+                  if picker.display_position == "bottom" then
+                    picker.suggestion_idx = #picker.suggestions
+                    picker.reveal_suggestion = true
+                  end
+                end
+              end,
+              draw_text = function(item, font, color, x, y, w, h)
+                local icon_font = lsp.symbols_tree.tree.icon_font
+                local kind = symbols.get_kind(item.symbol.data.type)
+                local icon_width = icon_font:get_width(kind.icon) + style.padding.x
+                renderer.draw_text(icon_font, kind.icon, x,
+                  common.round(y + (h - icon_font:get_height()) / 2),
+                  style.syntax[kind.color] or style.text)
+                common.draw_text(font, color, item.text, nil, x + icon_width, y, 0, h)
               end
             })
           end
@@ -3242,6 +3247,10 @@ command.add(nil, {
     lsp.toggle_diagnostics()
   end,
 
+  ["lsp:focus-symbols-tree"] = function()
+    lsp.symbols_tree:focus()
+  end,
+
   ["lsp:toggle-symbols-tree"] = function()
     lsp.symbols_tree:set_auto_hide(false)
     lsp.symbols_tree:toggle_visible(true, false, true, {
@@ -3294,6 +3303,7 @@ if core.menu_view then
       { id = "workspace-symbols", text = "Find Workspace Symbol...", command = "lsp:find-workspace-symbol" },
       { id = "symbols-tree", text = "Symbols Tree", command = "lsp:toggle-symbols-tree",
         checked = function() return lsp.symbols_tree:is_visible() end },
+      { id = "focus-symbols-tree", text = "Focus Symbols Tree", command = "lsp:focus-symbols-tree" },
       core.menu_view.DIVIDER,
       { id = "document-diagnostics", text = "Document Diagnostics", command = "lsp:view-document-diagnostics" },
       { id = "all-diagnostics", text = "All Diagnostics", command = "lsp:view-all-diagnostics" },
@@ -3329,6 +3339,7 @@ keymap.add {
   ["ctrl+alt+e"]        = "lsp:view-all-diagnostics",
   ["alt+shift+e"]       = "lsp:toggle-diagnostics",
   ["alt+shift+\\"]      = "lsp:toggle-symbols-tree",
+  ["ctrl+alt+shift+\\"] = "lsp:focus-symbols-tree",
   ["alt+shift+c"]       = "lsp:view-call-hierarchy",
   ["alt+c"]             = "lsp:code-action",
   ["alt+r"]             = "lsp:rename-symbol",

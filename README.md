@@ -54,6 +54,41 @@ On editor versions with the application menu, LSP commands are also available
 under **Tools > Language Server**, using their command predicates and assigned
 shortcuts. Older editor versions retain the command palette and keybindings.
 
+## Document Symbols
+
+The **alt+s** symbol picker and the symbols tree share the
+`config.plugins.lsp.symbols_order` setting:
+
+* `"document"` (default): source order, keeping parents before their children.
+* `"name"`: alphabetical sibling order, keeping symbols grouped by parent.
+* `"fuzzy"`: document order until searching, then sibling branches ranked by
+  their best matching symbol. Both views retain matching symbols and ancestor
+  context in the same grouped order.
+
+The picker displays symbol-kind icons using the bundled symbols font. Symbol
+names, qualified paths, and kinds remain searchable.
+
+Use **Ctrl+Alt+Shift+\\** (**LSP: Focus Symbols Tree**,
+`lsp:focus-symbols-tree`) to show and focus the panel without using the mouse.
+
+Within the panel, **Tab** cycles through the symbol list, filter textbox, and
+kind dropdown; **Shift+Tab** reverses the cycle. In the symbol list, **Up/Down**
+select symbols, **Left/Right** toggle expansion, and **Enter** jumps to the
+selected symbol and returns to the editor.
+
+**Escape** (`lsp-symbols-tree:unfocus`) returns focus to the source document
+without moving its caret or hiding the panel.
+
+On the kind dropdown, **Enter** or **Space** opens the options, **Up/Down**
+highlights an option, **Enter** applies it, and **Escape** cancels. **Tab** closes
+the options without applying them and moves to the next control. After closing
+the options, another **Escape** returns to the document.
+
+Set `config.plugins.lsp.symbolstree_expand_all = true` to expand every branch
+when symbols are loaded or refreshed. Branches can still be collapsed manually;
+the next refresh reapplies the default. Both settings are available in the
+settings GUI.
+
 ## Setting a LSP Server
 
 The easiest method of setting up a lsp server is by using the __[config.lua]__
@@ -250,6 +285,14 @@ config.plugins.lsp.more_yielding = false
 ---Determines the default visibility of the symbols tree (show, hide or auto).
 ---@type string
 config.plugins.lsp.symbolstree_visibility = "auto"
+
+---Ordering shared by the document symbol picker and symbols tree.
+---@type "document" | "name" | "fuzzy"
+config.plugins.lsp.symbols_order = "document"
+
+---Expand all symbols tree branches whenever results are rebuilt.
+---@type boolean
+config.plugins.lsp.symbolstree_expand_all = false
 ```
 
 ## TODO
