@@ -65,6 +65,10 @@ The **alt+s** symbol picker and the symbols tree share the
   their best matching symbol. Both views retain matching symbols and ancestor
   context in the same grouped order.
 
+The tree remembers each document's selected symbol, text filter, and kind filter
+alongside its cached symbols, restoring them when switching back to that document.
+The restored selection scrolls into view without animation.
+
 The picker displays symbol-kind icons using the bundled symbols font. Symbol
 names, qualified paths, and kinds remain searchable.
 

@@ -20,6 +20,12 @@ local SelectBox = require "widget.selectbox"
 
 local Lsp = nil
 
+---Panel state stored on its document alongside the protocol symbol cache.
+---@class lsp.ui.symbolstree.state
+---@field filter_text string
+---@field filter_kind integer
+---@field selected? lsp.protocol.DocumentSymbol | lsp.protocol.SymbolInformation
+
 ---@class lsp.ui.symbolstree : widget
 ---@field current_doc? core.doc
 ---@field current_docview? core.docview
@@ -189,9 +195,23 @@ function SymbolsTree:add_results(results, top_level)
   return items
 end
 
+---@param items lsp.symbols.item[]
+---@param source lsp.protocol.DocumentSymbol | lsp.protocol.SymbolInformation
+---@return lsp.symbols.item?
+local function restore_selection(items, source)
+  for _, item in ipairs(items) do
+    if item.source == source then return item end
+    local selected = item.childs and restore_selection(item.childs, source)
+    if selected then item.expanded = true; return selected end
+  end
+end
+
 ---@param results? lsp.protocol.DocumentSymbol[] | lsp.protocol.SymbolInformation[]
 function SymbolsTree:set_results(results)
   local selected = self.tree.selected_item and self.tree.selected_item.source
+  if not selected and self.current_doc and self.current_doc.lsp_symbols_state then
+    selected = self.current_doc.lsp_symbols_state.selected
+  end
   self.source_results = results
   self.order = config.plugins.lsp.symbols_order or "document"
   self.expand_all = config.plugins.lsp.symbolstree_expand_all == true
@@ -205,16 +225,13 @@ function SymbolsTree:set_results(results)
   end
 
   self.tree.items = self:add_results(results, true)
-  self.tree.selected_item = nil
-  if selected then
-    for _, item in ipairs(symbols.flatten(self.tree.items)) do
-      if item.source == selected then self.tree.selected_item = item; break end
-    end
-  end
+  self.tree.selected_item = selected and restore_selection(self.tree.items, selected) or nil
   add_select_kinds(self)
   self:set_filter(self.filter_kind)
   self.symbols_loaded = #self.tree.items > 0
-  if self:focused_control() == 1 then self:select_symbol(0) end
+  if self.tree.selected_item or self:focused_control() == 1 then
+    self:select_symbol(0, true)
+  end
 end
 
 ---Apply changed ordering/expansion settings without changing the active control.
@@ -236,11 +253,25 @@ function SymbolsTree:set_name_filter(text)
   apply_filter(self)
 end
 
+---Save document-local filters and selection before changing the panel's owner.
+function SymbolsTree:save_state()
+  if not self.current_doc then return end
+  ---@type lsp.ui.symbolstree.state
+  local state = self.current_doc.lsp_symbols_state or {}
+  state.filter_text, state.filter_kind = self.filter_text, self.filter_kind
+  -- Loading placeholders must not overwrite a selection awaiting fresh symbols.
+  if self.source_results then
+    state.selected = self.tree.selected_item and self.tree.selected_item.source
+  end
+  self.current_doc.lsp_symbols_state = state
+end
+
 function SymbolsTree:clear_current_doc(doc_check)
   if doc_check then
     local active_doc = self:get_active_doc()
     if doc_check ~= active_doc then return end
   end
+  self:save_state()
   self.current_doc = nil
   self.current_docview = nil
   self.source_results = nil
@@ -281,9 +312,11 @@ end
 
 ---Move the selected row and keep it visible; zero reveals the current/first row.
 ---@param direction integer
-function SymbolsTree:select_symbol(direction)
+---@param instant? boolean Cancel scroll animation and reveal the row immediately
+function SymbolsTree:select_symbol(direction, instant)
+  if instant then self.tree.scroll.to.y = self.tree.scroll.y end
   local item, _, y = self.tree:get_item(self.tree.selected_item, direction)
-  if item and item.data then self.tree:set_selection(item, y) end
+  if item and item.data then self.tree:set_selection(item, y, false, instant) end
   core.redraw = true
 end
 
@@ -406,13 +439,13 @@ function SymbolsTree:update_symbols()
       )
     then
       if #self.tree.items < 1 or self.tree.items[1].name ~= "no-symbols" then
+        self:clear_current_doc()
         self.tree.items = {
           {name = "no-symbols", label = "No Symbols Found"}
         }
         self.filter_kind = 0
         reset_selectbox(self)
         self.symbols_loaded = false
-        self:clear_current_doc()
       end
       if self.auto_hide then
         self:hide()
@@ -422,27 +455,32 @@ function SymbolsTree:update_symbols()
   end
 
   self.current_docview = view
-  if doc ~= self.current_doc or doc:get_change_id() ~= self.last_change_id then
-    if doc ~= self.current_doc and doc.lsp_symbols then
-      self.current_doc = doc
+  if doc ~= self.current_doc then
+    self:save_state()
+    self.current_doc = doc
+    self.source_results = nil
+    self.tree:clear()
+    self.tree.scroll.x, self.tree.scroll.to.x = 0, 0
+    self.tree.scroll.y, self.tree.scroll.to.y = 0, 0
+    ---@type lsp.ui.symbolstree.state
+    local state = doc.lsp_symbols_state or { filter_text = "", filter_kind = 0 }
+    doc.lsp_symbols_state = state
+    self.filter_text, self.filter_kind = state.filter_text, state.filter_kind
+    self.textbox:set_text(self.filter_text)
+    if doc.lsp_symbols then
       self.last_change_id = doc:get_change_id()
       self:set_results(doc.lsp_symbols)
       return
     end
-    if self.current_doc ~= doc and not doc.lsp_symbols then
-      self.source_results = nil
-      self.symbols_loaded = false
-      self.tree.items = {
-        {name = "loading", label = "Loading..."}
-      }
-      self.filter_kind = 0
-      reset_selectbox(self)
-    end
-    self.current_doc = doc
-    self.last_change_id = doc:get_change_id()
-  else
-    return
+    self.symbols_loaded = false
+    self.tree.items = {
+      {name = "loading", label = "Loading..."}
+    }
+    reset_selectbox(self)
+    self.last_change_id = nil
   end
+  if doc:get_change_id() == self.last_change_id then return end
+  self.last_change_id = doc:get_change_id()
 
   if self.fetching_docs[doc.abs_filename] then return end
 
@@ -481,13 +519,13 @@ function SymbolsTree:update_symbols()
               return
             end
             if #core.get_views_referencing_doc(doc) == 0 then return end
-            local active_doc = self:get_active_doc()
+            local active = doc == self.current_doc and doc == self:get_active_doc()
             if response.result and #response.result > 0 then
-              if doc == active_doc then
+              if active then
                 self:set_results(response.result)
               end
               doc.lsp_symbols = response.result
-            elseif doc == active_doc then
+            elseif active then
               self.source_results = nil
               self.tree.items = {
                 {name = "no-symbols", label = "No Symbols Found"}
@@ -496,7 +534,7 @@ function SymbolsTree:update_symbols()
               reset_selectbox(self)
               self.symbols_loaded = false
             end
-            if doc == active_doc then core.redraw = true end
+            if active then core.redraw = true end
           end,
           on_expired = function()
             -- retry if request expired without response
