@@ -266,11 +266,10 @@ function SymbolsTree:save_state()
   self.current_doc.lsp_symbols_state = state
 end
 
+---Clear the panel's document, optionally only if it still owns the request.
+---@param doc_check? core.doc
 function SymbolsTree:clear_current_doc(doc_check)
-  if doc_check then
-    local active_doc = self:get_active_doc()
-    if doc_check ~= active_doc then return end
-  end
+  if doc_check and doc_check ~= self.current_doc then return end
   self:save_state()
   self.current_doc = nil
   self.current_docview = nil
@@ -519,7 +518,7 @@ function SymbolsTree:update_symbols()
               return
             end
             if #core.get_views_referencing_doc(doc) == 0 then return end
-            local active = doc == self.current_doc and doc == self:get_active_doc()
+            local active = doc == self.current_doc
             if response.result and #response.result > 0 then
               if active then
                 self:set_results(response.result)
