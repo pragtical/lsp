@@ -35,6 +35,7 @@ local listbox = require "plugins.lsp.listbox"
 local protocol = require "plugins.lsp.protocol"
 local diagnostics = require "plugins.lsp.diagnostics"
 local workspaceedit = require "plugins.lsp.workspaceedit"
+local WorkProgress = require "plugins.lsp.workprogress"
 local Server = require "plugins.lsp.server"
 local Timer = require "plugins.lsp.timer"
 local RenameSymbol = require "plugins.lsp.ui.renamesymbol"
@@ -1214,6 +1215,26 @@ function lsp.start_server(filename, project_directory)
             ---@cast params lsp.plugin.showmessageparams
             if core.log then
               log(server, "%s", params.message)
+            end
+          end
+        )
+
+        client:add_request_listener(
+          "window/workDoneProgress/create",
+          function(server, request)
+            server:push_response(request.method, request.id, json.null)
+          end
+        )
+
+        client:add_message_listener(
+          "$/progress",
+          function(server, params)
+            if
+              type(params) == "table"
+              and
+              server.work_progress:apply(params.token, params.value)
+            then
+              core.redraw = true
             end
           end
         )
@@ -2990,6 +3011,43 @@ core.status_view:add_item({
   command = "lsp:view-document-diagnostics",
   position = 1,
   tooltip = "LSP Diagnostics",
+  separator = core.status_view.separator2
+})
+
+---@return string|nil server_name
+---@return lsp.workprogress.job|nil job The job updated last on any server.
+---@return integer open_count How many jobs are open on all servers.
+local function find_latest_work_progress()
+  local latest_server_name, latest_job, open_count = nil, nil, 0
+  for name, server in pairs(lsp.servers_running) do
+    local job, server_open_count = server.work_progress:latest()
+    open_count = open_count + server_open_count
+    if job and (not latest_job or job.update_order > latest_job.update_order)
+    then
+      latest_server_name, latest_job = name, job
+    end
+  end
+  return latest_server_name, latest_job, open_count
+end
+
+core.status_view:add_item({
+  predicate = function()
+    local _, job = find_latest_work_progress()
+    return job ~= nil
+  end,
+  name = "lsp:progress",
+  alignment = StatusView.Item.RIGHT,
+  get_item = function()
+    local server_name, job, open_count = find_latest_work_progress()
+    if not job then return {} end
+
+    local line = server_name .. ": " .. WorkProgress.describe(job)
+    if open_count > 1 then
+      line = line .. string.format(" (+%d more)", open_count - 1)
+    end
+    return { style.text, line }
+  end,
+  tooltip = "LSP server progress",
   separator = core.status_view.separator2
 })
 

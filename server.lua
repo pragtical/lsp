@@ -11,6 +11,7 @@ local json = require "plugins.lsp.json"
 local util = require "plugins.lsp.util"
 local protocol = require "plugins.lsp.protocol"
 local transport = require "plugins.lsp.transport"
+local WorkProgress = require "plugins.lsp.workprogress"
 local Object = require "core.object"
 
 ---@alias lsp.server.protocolparams lsp.protocol.LSPArray | lsp.protocol.LSPObject
@@ -60,6 +61,7 @@ local Object = require "core.object"
 ---@field public response_list lsp.protocol.ResponseMessage[]
 ---@field public notification_list lsp.server.request[]
 ---@field public raw_list lsp.server.request[]
+---@field public work_progress lsp.workprogress
 ---@field public command table<integer, string>? 
 ---@field public write_fails integer
 ---@field public write_fails_before_shutdown integer
@@ -257,6 +259,7 @@ function Server:new(options)
   self.response_list = {}
   self.notification_list = {}
   self.raw_list = {}
+  self.work_progress = WorkProgress()
   self.command = options.command
   self.transport_kind = options.transport or "stdio"
   self.host = options.host
@@ -477,7 +480,7 @@ function Server:initialize(workspace, editor_name, editor_version)
           -- moniker = {dynamicRegistration = false} -- not supported
         },
         window = {
-          -- workDoneProgress = true,
+          workDoneProgress = true,
           -- showMessage = {},
           showDocument = { support = true }
         },
