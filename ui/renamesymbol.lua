@@ -91,6 +91,23 @@ local function has_checked_positions(file)
   return false
 end
 
+---Find the byte where the character at a zero-based UTF-16 offset starts.
+---An offset at or past the end of the text gives the byte after the text.
+---@param text string
+---@param character integer
+---@return integer byte
+local function utf16_offset_to_byte(text, character)
+  if utf8extra.len(text) == #text then
+    return math.min(character + 1, #text + 1)
+  end
+  local units = 0
+  for byte, code in utf8extra.next, text do
+    if units >= character then return byte end
+    units = units + (code < 0x10000 and 1 or 2)
+  end
+  return #text + 1
+end
+
 ---Constructor
 ---@param workspace_edit lsp.protocol.WorkspaceEdit
 function RenameSymbol:new(workspace_edit)
@@ -215,12 +232,12 @@ function RenameSymbol:new(workspace_edit)
             for cpos=1, #changes do
               local change = changes[cpos - cremoved]
               if change.range.start.line+1 == line then
-                local col1 = self:utf16_to_utf8(
-                  text, change.range.start.character + 1
+                local col1 = utf16_offset_to_byte(
+                  text, change.range.start.character
                 )
-                local col2 = self:utf16_to_utf8(
+                local col2 = utf16_offset_to_byte(
                   text, change.range["end"].character
-                )
+                ) - 1
                 table.insert(positions, {col1 = col1, col2 = col2})
                 table.remove(changes, cpos - cremoved)
                 cremoved = cremoved + 1
@@ -545,35 +562,6 @@ function RenameSymbol:begin_replace()
     self.list.replacement = nil
     RenameSymbol.renaming = false
   end)
-end
-
----Converts a utf-16 column position into the equivalent utf-8 position.
----@param line string
----@param column integer
----@return integer col_position
-function RenameSymbol:utf16_to_utf8(line, column)
-  local line_len = line and #line or 0
-  local line_ulen = line and utf8extra.len(line) or 0
-  column = common.clamp(column, 1, line_len > 0 and line_len or 1)
-  -- no need for conversion so return column as is
-  if line_len == line_ulen then return column end
-  if column > 1 then
-    local col = 1
-    local utf8_pos = 1
-    for pos, code in utf8extra.next, line do
-      if col >= column then
-        return pos
-      end
-      utf8_pos = pos
-      if code < 0x010000 then
-        col = col + 1
-      else
-        col = col + 2
-      end
-    end
-    return utf8_pos
-  end
-  return column
 end
 
 ---Opens a DocView of the user selected match.
