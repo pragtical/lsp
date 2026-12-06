@@ -91,6 +91,9 @@ local function has_checked_positions(file)
   return false
 end
 
+---@class lsp.ui.renamesymbol.position : widget.searchreplacelist.lineposition
+---@field replacement string The new text the server sent for this location
+
 ---Find the byte where the character at a zero-based UTF-16 offset starts.
 ---An offset at or past the end of the text gives the byte after the text.
 ---@param text string
@@ -238,7 +241,9 @@ function RenameSymbol:new(workspace_edit)
                 local col2 = utf16_offset_to_byte(
                   text, change.range["end"].character
                 ) - 1
-                table.insert(positions, {col1 = col1, col2 = col2})
+                table.insert(positions, {
+                  col1 = col1, col2 = col2, replacement = change.newText
+                })
                 table.remove(changes, cpos - cremoved)
                 cremoved = cremoved + 1
               end
@@ -267,7 +272,6 @@ end
 local function symbols_rename_thread(id, replacement)
   local file_channel = thread.get_channel("lsp_symbol_rename"..id)
   local status_channel = thread.get_channel("lsp_symbol_rename_status"..id)
-  local replacement_len = #replacement
 
   if not file_channel or not status_channel then
     error("could not retrieve channels for symbols rename thread")
@@ -305,7 +309,9 @@ local function symbols_rename_thread(id, replacement)
             local col2 = pos.col2 + offset
 
             if pos.checked or type(pos.checked) == "nil" then
-              current_line = replace_substring(current_line, col1, col2, replacement)
+              local new_text = pos.replacement or replacement
+              local replacement_len = #new_text
+              current_line = replace_substring(current_line, col1, col2, new_text)
               local current_len = col2 - col1 + 1
               if current_len > replacement_len then
                 offset = offset - (current_len - replacement_len)
@@ -443,6 +449,29 @@ function RenameSymbol:filter_resource_operations(operations)
   return filtered
 end
 
+---Show the new text in the preview lines of a renamed file, each location
+---with the text the server sent for it.
+---@param file widget.searchreplacelist.file
+function RenameSymbol:show_renamed_lines(file)
+  for _, line in ipairs(file.lines) do
+    local offset = 0
+    for _, pos in ipairs(line.positions) do
+      ---@cast pos lsp.ui.renamesymbol.position
+      local col1, col2 = pos.col1 + offset, pos.col2 + offset
+      if pos.checked or type(pos.checked) == "nil" then
+        local new_text = pos.replacement or self.replacement
+        line.text = line.text:sub(1, col1 - 1)
+          .. new_text
+          .. line.text:sub(col2 + 1)
+        local length_change = #new_text - (col2 - col1 + 1)
+        offset = offset + length_change
+        col2 = col2 + length_change
+      end
+      pos.col1, pos.col2 = col1, col2
+    end
+  end
+end
+
 ---Starts the replacement procedure and worker threads using
 ---previously matched results.
 function RenameSymbol:begin_replace()
@@ -517,8 +546,8 @@ function RenameSymbol:begin_replace()
             elseif type(value) == "number" then
               self.total_files_processed = self.total_files_processed + 1
               status_channels[i]:pop()
-              self.list:apply_replacement(value)
               local item = self.list.items[value]
+              self:show_renamed_lines(item.file)
               for _, doc in ipairs(core.docs) do
                 if doc.abs_filename and item.file.path == doc.abs_filename then
                   doc:reload()
