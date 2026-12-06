@@ -56,15 +56,42 @@ function workspaceedit.apply_text_edit(server, doc, text_edit, end_col_offset)
   return true
 end
 
----Apply text edits to a document in reverse order.
+---Order edits by where they start, keeping the server's order for edits that
+---start at the same position, as the specification requires for inserts.
+---@param edits lsp.protocol.TextEdit[] | lsp.protocol.AnnotatedTextEdit[] | lsp.protocol.InsertReplaceEdit[]
+---@return table[] sorted_edits
+local function sort_edits_by_start(edits)
+  local positioned = {}
+  for index, text_edit in ipairs(edits) do
+    local range = get_edit_range(text_edit)
+    positioned[index] = {
+      text_edit = text_edit,
+      line = range and range.start.line or -1,
+      character = range and range.start.character or -1,
+      index = index,
+    }
+  end
+  table.sort(positioned, function(a, b)
+    if a.line ~= b.line then return a.line < b.line end
+    if a.character ~= b.character then return a.character < b.character end
+    return a.index < b.index
+  end)
+  return positioned
+end
+
+---Apply text edits to a document. Every range refers to the document as it
+---was before any of the edits, so they are applied from the last position
+---to the first, whatever order the server sent them in.
 ---@param server lsp.server
 ---@param doc core.doc
 ---@param edits lsp.protocol.TextEdit[] | lsp.protocol.AnnotatedTextEdit[] | lsp.protocol.InsertReplaceEdit[]
 ---@return boolean
 function workspaceedit.apply_text_edits(server, doc, edits)
   local ok = true
-  for i = #edits, 1, -1 do
-    ok = workspaceedit.apply_text_edit(server, doc, edits[i]) and ok
+  local sorted_edits = sort_edits_by_start(edits)
+  for i = #sorted_edits, 1, -1 do
+    ok = workspaceedit.apply_text_edit(server, doc, sorted_edits[i].text_edit)
+      and ok
   end
   return ok
 end
