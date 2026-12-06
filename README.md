@@ -299,6 +299,37 @@ config.plugins.lsp.symbols_order = "document"
 config.plugins.lsp.symbolstree_expand_all = false
 ```
 
+## Running the Tests
+
+The tests use Pragtical's own test runner, `core.test`, so they need
+nothing installed beyond the editor. From the plugin's folder:
+
+```sh
+scripts/runtests              # unit, then integration
+scripts/runtests unit
+scripts/runtests integration
+```
+
+`tests/unit` holds tests of single modules, such as the JSON module, with
+no documents or processes. `tests/integration` holds tests that need the
+running editor: documents, views, or a language server. The server tests
+start a small language server, `tests/support/fake_server.lua`, which
+Pragtical itself runs with `pragtical run`. Every `.lua` file under either
+folder is a test file, so shared helpers live in `tests/support`.
+
+Each run uses an empty user folder that holds only this checkout, so
+neither your configuration nor an installed copy of the plugin is loaded.
+The script stops if the editor ignores that folder, which happens when
+`pragtical` on your `PATH` is a launcher script that sets
+`PRAGTICAL_USERDIR` itself. Point `PRAGTICAL` at the editor binary then:
+
+```sh
+PRAGTICAL=/Applications/Pragtical.app/Contents/MacOS/pragtical scripts/runtests
+```
+
+The script sets `SDL_VIDEO_DRIVER=dummy` unless you set it, so the tests
+run without a display.
+
 ## TODO
 
 - [ ] Properly handle multiple opened project directories

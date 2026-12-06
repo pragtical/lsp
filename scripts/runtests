@@ -1,0 +1,67 @@
+#!/bin/sh
+# runtests - run the plugin's tests in Pragtical against this checkout
+set -eu
+
+readonly USAGE='usage: runtests [unit | integration | all]
+
+Runs the tests under tests/unit, tests/integration, or both (the default).
+PRAGTICAL names the editor to run, and defaults to "pragtical" on PATH.'
+
+# An empty user folder keeps the user's settings and any installed copy
+# of this plugin out of the run.
+make_user_folder() {
+	checkout=$1
+	user_folder=$(mktemp -d "${TMPDIR:-/tmp}/lsp-tests.XXXXXX")
+	mkdir "$user_folder/plugins"
+	ln -s "$checkout" "$user_folder/plugins/lsp"
+	printf '%s\n' "$user_folder"
+}
+
+# A launcher script can set PRAGTICAL_USERDIR itself and undo the empty
+# folder, so the run would quietly test the installed plugin instead.
+require_user_folder_kept() {
+	pragtical=$1
+	user_folder=$2
+	reported=$(PRAGTICAL_USERDIR=$user_folder "$pragtical" run -e \
+		'print("USERDIR=" .. USERDIR)' 2>/dev/null | sed -n 's/^USERDIR=//p')
+	if [ "$reported" != "$user_folder" ]; then
+		printf 'runtests: %s ignored PRAGTICAL_USERDIR and used %s.\n' \
+			"$pragtical" "${reported:-an unknown folder}" >&2
+		printf 'Set PRAGTICAL to the editor binary itself, not a launcher.\n' >&2
+		return 1
+	fi
+}
+
+run_kind() {
+	pragtical=$1
+	user_folder=$2
+	checkout=$3
+	kind=$4
+	printf '== %s\n' "$kind"
+	PRAGTICAL_USERDIR=$user_folder "$pragtical" test "$checkout/tests/$kind"
+}
+
+main() {
+	case ${1:-all} in
+		unit | integration) kinds=$1 ;;
+		all) kinds='unit integration' ;;
+		-h | --help) printf '%s\n' "$USAGE"; return 0 ;;
+		*) printf '%s\n' "$USAGE" >&2; return 2 ;;
+	esac
+
+	checkout=$(cd "$(dirname "$0")/.." && pwd -P)
+	pragtical=${PRAGTICAL:-pragtical}
+	user_folder=$(make_user_folder "$checkout")
+	trap 'rm -rf "$user_folder"' EXIT
+	export SDL_VIDEO_DRIVER="${SDL_VIDEO_DRIVER:-dummy}"
+
+	require_user_folder_kept "$pragtical" "$user_folder"
+
+	status=0
+	for kind in $kinds; do
+		run_kind "$pragtical" "$user_folder" "$checkout" "$kind" || status=1
+	done
+	return "$status"
+}
+
+main "$@"
