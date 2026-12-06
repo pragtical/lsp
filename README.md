@@ -302,8 +302,8 @@ config.plugins.lsp.symbolstree_expand_all = false
 ## TODO
 
 - [ ] Properly handle multiple opened project directories
-- [ ] Handle window/showMessage, window/showMessageRequest,
-  $/progress, telemetry/event
+- [x] Handle window/showMessage and window/showMessageRequest
+- [ ] Handle $/progress, telemetry/event
 - [x] Be able to search workspace symbols 'workspace/symbol'
 - [ ] Completion preselectSupport (needs autocomplete plugin change)
 - [x] Add symbol renaming support 'textDocument/rename'

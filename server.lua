@@ -478,7 +478,9 @@ function Server:initialize(workspace, editor_name, editor_version)
         },
         window = {
           -- workDoneProgress = true,
-          -- showMessage = {},
+          showMessage = {
+            messageActionItem = { additionalPropertiesSupport = true }
+          },
           showDocument = { support = true }
         },
         general = {
