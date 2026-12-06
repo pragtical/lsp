@@ -94,6 +94,10 @@ end
 ---@class lsp.ui.renamesymbol.position : widget.searchreplacelist.lineposition
 ---@field replacement string The new text the server sent for this location
 
+---@class lsp.ui.renamesymbol.documentsource
+---@field doc core.doc
+---@field change_id integer The document's change id when the preview was built
+
 ---Find the byte where the character at a zero-based UTF-16 offset starts.
 ---An offset at or past the end of the text gives the byte after the text.
 ---@param text string
@@ -109,6 +113,49 @@ local function utf16_offset_to_byte(text, character)
     units = units + (code < 0x10000 and 1 or 2)
   end
   return #text + 1
+end
+
+---@param file_path string
+---@return core.doc?
+local function find_open_doc(file_path)
+  local abs_filename = common.normalize_path(file_path) or file_path
+  for _, doc in ipairs(core.docs) do
+    if doc.abs_filename == abs_filename then return doc end
+  end
+  return nil
+end
+
+---@param file_path string
+---@return string[]? lines Each line keeps its line ending
+local function read_file_lines(file_path)
+  local file = io.open(file_path, "r")
+  if not file then return nil end
+  local lines = {}
+  for text in file:lines("L") do
+    lines[#lines + 1] = text
+  end
+  file:close()
+  return lines
+end
+
+---Locate the edits that start on one line, as byte columns in its text.
+---Takes those edits off the front of `changes`, which is sorted by start.
+---@param text string
+---@param line integer
+---@param changes lsp.protocol.TextEdit[]
+---@return lsp.ui.renamesymbol.position[]
+local function take_line_positions(text, line, changes)
+  local positions = {}
+  while changes[1] and changes[1].range.start.line + 1 == line do
+    local change = table.remove(changes, 1)
+    local range = change.range
+    table.insert(positions, {
+      col1 = utf16_offset_to_byte(text, range.start.character),
+      col2 = utf16_offset_to_byte(text, range["end"].character) - 1,
+      replacement = change.newText,
+    })
+  end
+  return positions
 end
 
 ---Constructor
@@ -129,6 +176,8 @@ function RenameSymbol:new(workspace_edit)
   self.applied_resource_operations = {}
   self.failed_resource_operation = nil
   self.replacement = nil
+  ---@type table<string,lsp.ui.renamesymbol.documentsource>
+  self.document_sources = {}
   self.title = Label(self, "")
   self.line = Line(self, 2, style.padding.x)
   self.resource_operations = workspaceedit.get_resource_operations(workspace_edit)
@@ -187,8 +236,8 @@ function RenameSymbol:new(workspace_edit)
     MessageBox.warning(
       "Apply Rename",
       {
-        "This process will modify all selected file locations and\n"
-        .. "reload opened documents where rename is also performed.\n"
+        "This process will modify all selected file locations.\n"
+        .. "Open documents are changed in the editor and left unsaved.\n"
         .. resource_text
         .. "For safety do not edit any files until renaming finishes.\n\n"
         .. "Do you still want to proceed?"
@@ -209,61 +258,55 @@ function RenameSymbol:new(workspace_edit)
   if not workspace_edit then return end
 
   core.add_thread(function()
-    for file_uri, changes in pairs(workspaceedit.get_text_document_changes(workspace_edit)) do
-      table.sort(changes, function(a, b)
-        if a.range.start.line == b.range.start.line then
-          return a.range.start.character < b.range.start.character
-        end
-        return a.range.start.line < b.range.start.line
-      end)
-      local file_path = util.tofilename(file_uri)
-      local file = io.open(file_path, "r")
-      if file then
-        ---@type widget.searchreplacelist.line[]
-        local lines = {}
-        local line = 0
-        for text in file:lines("L") do
-          line = line + 1
-          ---@type widget.searchreplacelist.lineposition[]
-          local positions = {}
-          if #changes > 0 and line == changes[1].range.start.line+1 then
-            if not self.replacement then
-              self.replacement = changes[1].newText
-              self.list.replacement = self.replacement
-            end
-            local cremoved = 0
-            for cpos=1, #changes do
-              local change = changes[cpos - cremoved]
-              if change.range.start.line+1 == line then
-                local col1 = utf16_offset_to_byte(
-                  text, change.range.start.character
-                )
-                local col2 = utf16_offset_to_byte(
-                  text, change.range["end"].character
-                ) - 1
-                table.insert(positions, {
-                  col1 = col1, col2 = col2, replacement = change.newText
-                })
-                table.remove(changes, cpos - cremoved)
-                cremoved = cremoved + 1
-              end
-            end
-            table.insert(lines, {
-              line = line,
-              text = text,
-              positions = positions
-            })
-          end
-          if line % 100 == 0 then coroutine.yield() end
-        end
-        self.list:add_file(file_path, lines)
-        core.redraw = true
-        file:close()
-      end
-    end
-    self:update_resource_operation_rows()
-    self.calculating = false
+    self:build_preview(workspace_edit)
   end)
+end
+
+---List every location the rename will change, reading open documents
+---rather than their files. Yields, so run it inside a thread.
+---@param workspace_edit lsp.protocol.WorkspaceEdit
+function RenameSymbol:build_preview(workspace_edit)
+  for file_uri, changes in pairs(workspaceedit.get_text_document_changes(workspace_edit)) do
+    table.sort(changes, function(a, b)
+      if a.range.start.line == b.range.start.line then
+        return a.range.start.character < b.range.start.character
+      end
+      return a.range.start.line < b.range.start.line
+    end)
+    local file_path = util.tofilename(file_uri)
+    -- An open document may hold edits not yet saved, and the server
+    -- computed its positions against those, not against the file on disk.
+    local doc = find_open_doc(file_path)
+    local source_lines = doc and doc.lines or read_file_lines(file_path)
+    if source_lines then
+      if doc then
+        self.document_sources[file_path] = {
+          doc = doc, change_id = doc:get_change_id()
+        }
+      end
+      if not self.replacement and changes[1] then
+        self.replacement = changes[1].newText
+        self.list.replacement = self.replacement
+      end
+      ---@type widget.searchreplacelist.line[]
+      local lines = {}
+      for line, text in ipairs(source_lines) do
+        if not changes[1] then break end
+        if line == changes[1].range.start.line + 1 then
+          table.insert(lines, {
+            line = line,
+            text = text,
+            positions = take_line_positions(text, line, changes)
+          })
+        end
+        if line % 100 == 0 then coroutine.yield() end
+      end
+      self.list:add_file(file_path, lines)
+      core.redraw = true
+    end
+  end
+  self:update_resource_operation_rows()
+  self.calculating = false
 end
 
 ---Symbols rename wordker thread function.
@@ -449,8 +492,6 @@ function RenameSymbol:filter_resource_operations(operations)
   return filtered
 end
 
----Show the new text in the preview lines of a renamed file, each location
----with the text the server sent for it.
 ---@param file widget.searchreplacelist.file
 function RenameSymbol:show_renamed_lines(file)
   for _, line in ipairs(file.lines) do
@@ -472,125 +513,188 @@ function RenameSymbol:show_renamed_lines(file)
   end
 end
 
+---Rename the checked locations inside an open document, from the last to
+---the first so earlier columns stay valid. The document is left unsaved.
+---@param file widget.searchreplacelist.file
+---@param source lsp.ui.renamesymbol.documentsource
+---@return boolean renamed False when the document closed or changed since
+---the preview was built.
+function RenameSymbol:rename_in_document(file, source)
+  local doc = source.doc
+  if find_open_doc(file.path) ~= doc or doc:get_change_id() ~= source.change_id then
+    core.error(
+      "[LSP] Skipped rename in %s: the document was changed or closed after "
+        .. "the preview was built. Run the rename again.",
+      relative_path(file.path)
+    )
+    return false
+  end
+  for line_index = #file.lines, 1, -1 do
+    local line = file.lines[line_index]
+    for pos_index = #line.positions, 1, -1 do
+      local pos = line.positions[pos_index]
+      ---@cast pos lsp.ui.renamesymbol.position
+      if pos.checked or type(pos.checked) == "nil" then
+        doc:remove(line.line, pos.col1, line.line, pos.col2 + 1)
+        doc:insert(line.line, pos.col1, pos.replacement or self.replacement)
+      end
+    end
+  end
+  return true
+end
+
 ---Starts the replacement procedure and worker threads using
 ---previously matched results.
 function RenameSymbol:begin_replace()
   core.add_thread(function()
-    RenameSymbol.renaming = true
-    self.total_files_processed = 0
-    self.resource_operations_processed = 0
-    self.resource_operations_failed = false
-    self.applied_resource_operations = {}
-    self.failed_resource_operation = nil
-    self:update_resource_operation_rows()
-    local workers = self.list.total_files > 0
-      and math.min(math.ceil(thread.get_cpu_count() / 2) + 1, self.list.total_files)
-      or 0
-
-    ---@type thread.Thread[]
-    local threads = {}
-    ---@type thread.Channel[]
-    local file_channels = {}
-    ---@type thread.Channel[]
-    local status_channels = {}
-
-    if workers > 0 then
-      -- create all threads and channels
-      for id=1, workers, 1 do
-        table.insert(
-          file_channels,
-          thread.get_channel("lsp_symbol_rename"..id)
-        )
-        table.insert(
-          status_channels,
-          thread.get_channel("lsp_symbol_rename_status"..id)
-        )
-        table.insert(
-          threads,
-          thread.create(
-            "lspsrpool"..id, symbols_rename_thread, id, self.replacement
-          )
-        )
-      end
-
-      -- populate all replace channels by distributing the load
-      local next_file_channel = 1
-      for i, file in self.list:each_file() do
-        file_channels[next_file_channel]:push({i, file})
-        next_file_channel = next_file_channel + 1
-        if next_file_channel > workers then
-          next_file_channel = 1
-        end
-        if i % 100 == 0 then
-          coroutine.yield()
-          core.redraw = true
-        end
-      end
-
-      -- send stop command to all threads
-      for _, chan in ipairs(file_channels) do
-        chan:push("{{stop}}")
-      end
-
-      -- wait for all worker threads to finish
-      local c = 0
-      while #status_channels > 0 do
-        for i=1, #status_channels do
-          local value
-          repeat
-            value = status_channels[i]:first()
-            if value == "{{done}}" then
-              status_channels[i]:clear()
-              table.remove(status_channels, i)
-              goto outside
-            elseif type(value) == "number" then
-              self.total_files_processed = self.total_files_processed + 1
-              status_channels[i]:pop()
-              local item = self.list.items[value]
-              self:show_renamed_lines(item.file)
-              for _, doc in ipairs(core.docs) do
-                if doc.abs_filename and item.file.path == doc.abs_filename then
-                  doc:reload()
-                end
-              end
-              core.redraw = true
-            end
-            if c % 100 == 0 then coroutine.yield() end
-            c = c + 1
-          until not value
-          core.redraw = true
-        end
-        ::outside::
-        c = c + 1
-        core.redraw = true
-        if c % 100 == 0 then coroutine.yield() end
-      end
-    end
-
-    if #self.resource_operations > 0 then
-      for index, operation in ipairs(self.resource_operations) do
-        if not self:resource_operation_will_apply(operation) then
-          goto continue
-        end
-        if not workspaceedit.apply_resource_operation(operation) then
-          self.resource_operations_failed = true
-          self.failed_resource_operation = operation
-          self:update_resource_operation_rows()
-          core.error("[LSP] Could not apply rename file operation.")
-          break
-        end
-        self.resource_operations_processed = self.resource_operations_processed + 1
-        self.applied_resource_operations[operation] = true
-        self:update_resource_operation_rows()
-        ::continue::
-        if index % 10 == 0 then coroutine.yield() end
-      end
-    end
-
-    self.renamed = true
-    self.list.replacement = nil
-    RenameSymbol.renaming = false
+    self:apply_rename()
   end)
+end
+
+---Rename every checked location: open documents in the editor, others
+---on disk through worker threads. Yields, so run it inside a thread.
+function RenameSymbol:apply_rename()
+  RenameSymbol.renaming = true
+  self.total_files_processed = 0
+  self.resource_operations_processed = 0
+  self.resource_operations_failed = false
+  self.applied_resource_operations = {}
+  self.failed_resource_operation = nil
+  self:update_resource_operation_rows()
+
+  ---@type { index: integer, file: widget.searchreplacelist.file }[]
+  local disk_files = {}
+  ---@type table<string,core.doc>
+  local docs_to_reload = {}
+  for i, file in self.list:each_file() do
+    local source = self.document_sources[file.path]
+    local doc = not source and find_open_doc(file.path)
+    if source then
+      if self:rename_in_document(file, source) then
+        self.total_files_processed = self.total_files_processed + 1
+        self:show_renamed_lines(file)
+      end
+    elseif doc and doc:is_dirty() then
+      core.error(
+        "[LSP] Skipped rename in %s: it was opened and edited after the "
+          .. "preview was built. Run the rename again.",
+        relative_path(file.path)
+      )
+    else
+      -- Opened after the preview but unchanged, so reloading loses nothing.
+      if doc then docs_to_reload[file.path] = doc end
+      table.insert(disk_files, { index = i, file = file })
+    end
+    if i % 100 == 0 then
+      coroutine.yield()
+      core.redraw = true
+    end
+  end
+
+  local workers = #disk_files > 0
+    and math.min(math.ceil(thread.get_cpu_count() / 2) + 1, #disk_files)
+    or 0
+
+  ---@type thread.Thread[]
+  local threads = {}
+  ---@type thread.Channel[]
+  local file_channels = {}
+  ---@type thread.Channel[]
+  local status_channels = {}
+
+  if workers > 0 then
+    -- create all threads and channels
+    for id=1, workers, 1 do
+      table.insert(
+        file_channels,
+        thread.get_channel("lsp_symbol_rename"..id)
+      )
+      table.insert(
+        status_channels,
+        thread.get_channel("lsp_symbol_rename_status"..id)
+      )
+      table.insert(
+        threads,
+        thread.create(
+          "lspsrpool"..id, symbols_rename_thread, id, self.replacement
+        )
+      )
+    end
+
+    -- populate all replace channels by distributing the load
+    local next_file_channel = 1
+    for i, disk_file in ipairs(disk_files) do
+      file_channels[next_file_channel]:push({disk_file.index, disk_file.file})
+      next_file_channel = next_file_channel + 1
+      if next_file_channel > workers then
+        next_file_channel = 1
+      end
+      if i % 100 == 0 then
+        coroutine.yield()
+        core.redraw = true
+      end
+    end
+
+    -- send stop command to all threads
+    for _, chan in ipairs(file_channels) do
+      chan:push("{{stop}}")
+    end
+
+    -- wait for all worker threads to finish
+    local c = 0
+    while #status_channels > 0 do
+      for i=1, #status_channels do
+        local value
+        repeat
+          value = status_channels[i]:first()
+          if value == "{{done}}" then
+            status_channels[i]:clear()
+            table.remove(status_channels, i)
+            goto outside
+          elseif type(value) == "number" then
+            self.total_files_processed = self.total_files_processed + 1
+            status_channels[i]:pop()
+            local item = self.list.items[value]
+            self:show_renamed_lines(item.file)
+            local doc = docs_to_reload[item.file.path]
+            if doc then doc:reload() end
+            core.redraw = true
+          end
+          if c % 100 == 0 then coroutine.yield() end
+          c = c + 1
+        until not value
+        core.redraw = true
+      end
+      ::outside::
+      c = c + 1
+      core.redraw = true
+      if c % 100 == 0 then coroutine.yield() end
+    end
+  end
+
+  if #self.resource_operations > 0 then
+    for index, operation in ipairs(self.resource_operations) do
+      if not self:resource_operation_will_apply(operation) then
+        goto continue
+      end
+      if not workspaceedit.apply_resource_operation(operation) then
+        self.resource_operations_failed = true
+        self.failed_resource_operation = operation
+        self:update_resource_operation_rows()
+        core.error("[LSP] Could not apply rename file operation.")
+        break
+      end
+      self.resource_operations_processed = self.resource_operations_processed + 1
+      self.applied_resource_operations[operation] = true
+      self:update_resource_operation_rows()
+      ::continue::
+      if index % 10 == 0 then coroutine.yield() end
+    end
+  end
+
+  self.renamed = true
+  self.list.replacement = nil
+  RenameSymbol.renaming = false
 end
 
 ---Opens a DocView of the user selected match.
