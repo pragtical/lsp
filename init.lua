@@ -2442,6 +2442,7 @@ function lsp.request_document_format(doc, on_save)
         indent_type, indent_size = config.tab_type, config.indent_size
       end
       if on_save then doc.lsp_formatting = true end
+      local change_id = doc:get_change_id()
       server:push_request('textDocument/formatting', {
         params = {
           textDocument = {
@@ -2458,6 +2459,8 @@ function lsp.request_document_format(doc, on_save)
         callback = function(server, response)
           if response.error and response.error.message then
             log(server, "Error formatting: " .. response.error.message)
+          elseif doc:get_change_id() ~= change_id then
+            log(server, "Formatting skipped: the document changed meanwhile")
           elseif response.result and #response.result > 0 then
             ---@cast response.result lsp.protocol.TextEdit[]
             workspaceedit.apply_text_edits(server, doc, response.result)

@@ -56,8 +56,8 @@ function workspaceedit.apply_text_edit(server, doc, text_edit, end_col_offset)
   return true
 end
 
----Order edits by where they start, keeping the server's order for edits that
----start at the same position, as the specification requires for inserts.
+---Sort edits by start, keeping the server's order for edits that start
+---together, as the specification requires for inserts.
 ---@param edits lsp.protocol.TextEdit[] | lsp.protocol.AnnotatedTextEdit[] | lsp.protocol.InsertReplaceEdit[]
 ---@return table[] sorted_edits
 local function sort_edits_by_start(edits)
@@ -79,9 +79,8 @@ local function sort_edits_by_start(edits)
   return positioned
 end
 
----Apply text edits to a document. Every range refers to the document as it
----was before any of the edits, so they are applied from the last position
----to the first, whatever order the server sent them in.
+---Apply text edits from the last position to the first, because every
+---range refers to the document before any edit.
 ---@param server lsp.server
 ---@param doc core.doc
 ---@param edits lsp.protocol.TextEdit[] | lsp.protocol.AnnotatedTextEdit[] | lsp.protocol.InsertReplaceEdit[]
