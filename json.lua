@@ -209,15 +209,15 @@ local function decode_error(str, idx, msg)
       col_count = 1
     end
   end
-  error_message = string.format("%s at line %d col %d", msg, line_count, col_count)
+  error({
+    decode_fault = string.format(
+      "%s at line %d col %d", msg, line_count, col_count
+    )
+  })
 end
 
 
 local function next_char(str, idx, set, negate)
-  if type(idx) ~= "number" then
-    decode_error(str, #str, "invalid json string")
-    return #str + 1
-  end
   for i = idx, #str do
     if set[str:sub(i, i)] ~= negate then
       return i
@@ -426,15 +426,22 @@ function json.decode(str)
     error("expected argument of type string, got " .. type(str))
   end
   error_message = ""
-  local res, idx = parse(str, next_char(str, 1, space_chars, true))
-  idx = next_char(str, idx, space_chars, true)
-  if idx <= #str then
-    decode_error(str, idx, "trailing garbage")
+  local parsed, outcome = pcall(function()
+    local res, idx = parse(str, next_char(str, 1, space_chars, true))
+    idx = next_char(str, idx, space_chars, true)
+    if idx <= #str then
+      decode_error(str, idx, "trailing garbage")
+    end
+    return res
+  end)
+  if parsed then
+    return outcome
   end
-  if error_message ~= "" then
+  if type(outcome) == "table" and outcome.decode_fault then
+    error_message = outcome.decode_fault
     return false
   end
-  return res
+  error(outcome, 0)
 end
 
 local function indent(code, level, indent_width)
