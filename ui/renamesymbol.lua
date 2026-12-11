@@ -196,19 +196,31 @@ function RenameSymbol:new(workspace_edit)
       self.resource_operation_rows[operation] = #self.resource_list.rows
     end
 
-    local resource_list_on_mouse_pressed = self.resource_list.on_mouse_pressed
-    self.resource_list.on_mouse_pressed = function(this, button, x, y, clicks)
-      local result = resource_list_on_mouse_pressed(this, button, x, y, clicks)
-      if button == "left" and clicks > 1 then
-        local index = this:get_row_at_position(x, y)
-        local operation = index and this:get_row_data(index)
-        if operation and operation.kind == "delete" then
-          self.skipped_resource_operations[operation] =
-            not self.skipped_resource_operations[operation] or nil
-          self:update_resource_operation_rows()
-        end
+    ---@param operation lsp.protocol.WorkspaceEditDocumentChange
+    local function activate_operation(_, _, operation)
+      if operation.kind == "delete" then
+        self.skipped_resource_operations[operation] =
+          not self.skipped_resource_operations[operation] or nil
+        self:update_resource_operation_rows()
       end
-      return result
+    end
+
+    if ListBox.on_row_activate then
+      self.resource_list.on_row_activate = activate_operation
+    else
+      -- Older Widget versions expose double-clicks only through mouse events.
+      local on_mouse_pressed = self.resource_list.on_mouse_pressed
+      self.resource_list.on_mouse_pressed = function(this, button, x, y, clicks)
+        local result = on_mouse_pressed(this, button, x, y, clicks)
+        if result and not this.is_scrolling and button == "left" and clicks > 1 then
+          local index = this:get_row_at_position(x, y)
+          if index then
+            this:set_selected(index)
+            activate_operation(this, index, this:get_row_data(index))
+          end
+        end
+        return result
+      end
     end
   end
 
@@ -817,7 +829,12 @@ end
 --
 -- Register commands and Key bindings for the RenameSymbol widget view
 --
-command.add(RenameSymbol, {
+command.add(function()
+  local view = core.active_view
+  if not view or not view:extends(RenameSymbol) then return false end
+  local focused = Widget.get_focused and Widget.get_focused()
+  return not focused or focused == view or focused == view.list, view
+end, {
   ["lsp-symbol-rename:select-previous"] = function(view)
     view.list:select_prev()
   end,
