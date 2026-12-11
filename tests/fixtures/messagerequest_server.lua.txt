@@ -1,0 +1,49 @@
+-- Run as a child process, not as a test discovered by core.test.
+local json = dofile(assert(arg[1]) .. "/json.lua")
+io.stdout:setvbuf("no")
+
+local function send(message)
+  message.jsonrpc = "2.0"
+  local body = json.encode(message)
+  io.write("Content-Length: " .. #body .. "\r\n\r\n" .. body)
+end
+
+local function receive()
+  local length
+  while true do
+    local line = io.read("*l")
+    if not line then return end
+    line = line:gsub("\r$", "")
+    if line == "" then break end
+    length = tonumber(line:match("^Content%-Length: (%d+)$")) or length
+  end
+  return assert(json.decode(assert(io.read(assert(length)))))
+end
+
+local initialize_id
+while true do
+  local message = receive()
+  if not message then break end
+  if message.method == "initialize" then
+    initialize_id = message.id
+    send({ id = "startup-question", method = "window/showMessageRequest", params = {
+      type = 2, message = "Reload configuration?",
+      actions = { { title = "Reload", extra = 12 } }
+    } })
+  elseif message.id == "startup-question" then
+    assert(not message.error)
+    local version = "dismissed"
+    if message.result then
+      assert(message.result.title == "Reload" and message.result.extra == 12)
+      version = "chosen:12"
+    end
+    send({ id = initialize_id, result = {
+      capabilities = { hoverProvider = true },
+      serverInfo = { name = "Message Request Test", version = version }
+    } })
+  elseif message.method == "shutdown" then
+    send({ id = message.id, result = json.null })
+  elseif message.method == "exit" then
+    break
+  end
+end
