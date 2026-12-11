@@ -777,6 +777,20 @@ protocol.MessageType = {
 	Debug = 5
 }
 
+---Parameters for a server message displayed to the user.
+---@class lsp.protocol.ShowMessageParams
+---@field type lsp.protocol.MessageType
+---@field message string
+
+---A server-provided action whose additional properties are returned unchanged.
+---@class lsp.protocol.MessageActionItem
+---@field title string
+---@field [string] lsp.protocol.LSPAny
+
+---A server message that waits for an action or a null dismissal response.
+---@class lsp.protocol.ShowMessageRequestParams : lsp.protocol.ShowMessageParams
+---@field actions? lsp.protocol.MessageActionItem[]
+
 
 ---A set of predefined position encoding kinds.
 ---

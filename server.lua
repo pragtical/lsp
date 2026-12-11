@@ -62,6 +62,7 @@ local Object = require "core.object"
 ---@field public notification_list lsp.server.request[]
 ---@field public raw_list lsp.server.request[]
 ---@field public work_progress lsp.workprogress
+---@field public pending_message_requests integer Number of server questions awaiting a user response.
 ---@field public command table<integer, string>? 
 ---@field public write_fails integer
 ---@field public write_fails_before_shutdown integer
@@ -260,6 +261,7 @@ function Server:new(options)
   self.notification_list = {}
   self.raw_list = {}
   self.work_progress = WorkProgress()
+  self.pending_message_requests = 0
   self.command = options.command
   self.transport_kind = options.transport or "stdio"
   self.host = options.host
@@ -481,7 +483,9 @@ function Server:initialize(workspace, editor_name, editor_version)
         },
         window = {
           workDoneProgress = true,
-          -- showMessage = {},
+          showMessage = {
+            messageActionItem = { additionalPropertiesSupport = true }
+          },
           showDocument = { support = true }
         },
         general = {
@@ -709,6 +713,10 @@ function Server:process_requests()
   if pending or not ready then return nil end
   local remove_request = nil
   for index, request in ipairs(self.request_list) do
+    -- Initialization may wait for the user to answer a server question.
+    if request.id == 1 and self.pending_message_requests > 0 then
+      request.timestamp = os.time() + (request.timeout or 1)
+    end
     if request.times_sent > 0 and request.timestamp < os.time() then
       if request.id ~= 1 then -- Initialize request may take some time
         remove_request = index
@@ -821,7 +829,7 @@ end
 
 ---Sends all queued client responses to server.
 function Server:process_client_responses()
-  if not self.initialized then return end
+  -- Servers can ask window/showMessageRequest before initialize completes.
   local ready, pending = self:update_transport()
   if pending or not ready then return end
 
@@ -1636,6 +1644,7 @@ function Server:stop()
   self.raw_list = {}
   self.running = false
   self.work_progress.jobs = {}
+  self.pending_message_requests = 0
 end
 
 ---Shutdown the server if not running or amount of write fails

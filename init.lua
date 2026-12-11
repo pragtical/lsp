@@ -36,6 +36,7 @@ local protocol = require "plugins.lsp.protocol"
 local diagnostics = require "plugins.lsp.diagnostics"
 local workspaceedit = require "plugins.lsp.workspaceedit"
 local WorkProgress = require "plugins.lsp.workprogress"
+local messagerequest = require "plugins.lsp.messagerequest"
 local Server = require "plugins.lsp.server"
 local Timer = require "plugins.lsp.timer"
 local RenameSymbol = require "plugins.lsp.ui.renamesymbol"
@@ -74,10 +75,6 @@ local snippets_found, snippets = pcall(require, "plugins.snippets")
 ---@class lsp.plugin.publishdiagnosticsparams
 ---@field uri lsp.protocol.DocumentUri
 ---@field diagnostics lsp.protocol.Diagnostic[]
-
----@class lsp.plugin.showmessageparams
----@field type lsp.protocol.MessageType
----@field message string
 
 --
 -- Main plugin functionality
@@ -346,6 +343,8 @@ lsp.servers = {}
 ---List of running servers
 ---@type table<string, lsp.server>
 lsp.servers_running = {}
+
+local waiting_questions = messagerequest.WaitingQuestions()
 
 ---Flag that indicates if last autocomplete request was a trigger
 ---to prevent requesting another autocompletion request until the
@@ -1213,7 +1212,7 @@ function lsp.start_server(filename, project_directory)
         client:add_message_listener(
           "window/logMessage",
           function(server, params)
-            ---@cast params lsp.plugin.showmessageparams
+            ---@cast params lsp.protocol.ShowMessageParams
             if core.log then
               log(server, "%s", params.message)
             end
@@ -1238,6 +1237,15 @@ function lsp.start_server(filename, project_directory)
             then
               core.redraw = true
             end
+          end
+        )
+
+        client:add_request_listener(
+          "window/showMessageRequest",
+          function(server, request)
+            server.pending_message_requests = server.pending_message_requests + 1
+            waiting_questions:add(server, request)
+            core.redraw = true
           end
         )
 
@@ -1282,7 +1290,7 @@ function lsp.start_server(filename, project_directory)
         client:add_message_listener(
           "window/showMessage",
           function(server, params)
-            ---@cast params lsp.plugin.showmessageparams
+            ---@cast params lsp.protocol.ShowMessageParams
             local log_func = "log_quiet"
             if params.type == protocol.MessageType.Error then
               log_func = "error"
@@ -3054,6 +3062,66 @@ core.status_view:add_item({
   separator = core.status_view.separator2
 })
 
+---@param server lsp.server
+---@return boolean
+local function is_server_running(server)
+  return lsp.servers_running[server.name] == server
+    and server.transport:is_running()
+end
+
+---@return integer
+local function count_waiting_questions()
+  waiting_questions:forget_stopped(is_server_running)
+  return waiting_questions:count()
+end
+
+local function open_oldest_question()
+  waiting_questions:forget_stopped(is_server_running)
+  local question = waiting_questions:take_oldest()
+  if not question then return end
+
+  local server, request = question.server, question.request
+  ---@type lsp.protocol.ShowMessageRequestParams
+  local params = request.params or {}
+  core.nag_view:show(
+    messagerequest.title(server.name, params.type),
+    tostring(params.message or ""),
+    messagerequest.options(params.actions),
+    function(option)
+      if not is_server_running(server) then return end
+      server.pending_message_requests = server.pending_message_requests - 1
+      server:push_response(
+        request.method, request.id, messagerequest.reply(option)
+      )
+    end
+  )
+end
+
+command.add(
+  function() return count_waiting_questions() > 0 end,
+  { ["lsp:answer-server-question"] = open_oldest_question }
+)
+
+core.status_view:add_item({
+  predicate = function() return count_waiting_questions() > 0 end,
+  name = "lsp:question",
+  alignment = StatusView.Item.RIGHT,
+  get_item = function()
+    local question = waiting_questions:oldest()
+    if not question then return {} end
+
+    local line = question.server.name .. " asks a question"
+    local waiting_count = waiting_questions:count()
+    if waiting_count > 1 then
+      line = line .. string.format(" (+%d more)", waiting_count - 1)
+    end
+    return { style.accent, line }
+  end,
+  command = "lsp:answer-server-question",
+  tooltip = "Click to answer",
+  separator = core.status_view.separator2
+})
+
 --
 -- Register autocomplete icons
 --
@@ -3370,6 +3438,7 @@ if core.menu_view then
       { id = "all-diagnostics", text = "All Diagnostics", command = "lsp:view-all-diagnostics" },
       { id = "diagnostics", text = "Show Diagnostics", command = "lsp:toggle-diagnostics",
         checked = function() return config.plugins.lsp.show_diagnostics end },
+      { id = "answer-question", text = "Answer Server Question...", command = "lsp:answer-server-question" },
       core.menu_view.DIVIDER,
       { id = "servers", text = "Servers", items = {
         { id = "start", text = "Start", command = "lsp:start-servers" },

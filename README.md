@@ -93,6 +93,13 @@ when symbols are loaded or refreshed. Branches can still be collapsed manually;
 the next refresh reapplies the default. Both settings are available in the
 settings GUI.
 
+## Server Questions
+
+When a server asks a question, a clickable status-bar item appears without
+interrupting your work. Click it or run `lsp:answer-server-question` to open
+the oldest waiting question in Pragtical's dialog. Choose a server-provided
+action, or use Dismiss or Escape to reply without selecting an action.
+
 ## Setting a LSP Server
 
 The easiest method of setting up a lsp server is by using the __[config.lua]__
@@ -302,8 +309,8 @@ config.plugins.lsp.symbolstree_expand_all = false
 ## TODO
 
 - [ ] Properly handle multiple opened project directories
-- [x] Handle window/showMessage and $/progress
-- [ ] Handle window/showMessageRequest, telemetry/event
+- [x] Handle window/showMessage, window/showMessageRequest and $/progress
+- [ ] Handle telemetry/event
 - [x] Be able to search workspace symbols 'workspace/symbol'
 - [ ] Completion preselectSupport (needs autocomplete plugin change)
 - [x] Add symbol renaming support 'textDocument/rename'

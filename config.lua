@@ -984,6 +984,7 @@ lspconfig.sumneko_lua = add_lsp {
         enable = true
       },
       workspace = {
+        checkThirdParty = "Ask",
         library = system.get_file_info(
           core.root_project().path .. PATHSEP .. "data/core/init.lua"
         ) and {
