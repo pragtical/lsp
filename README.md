@@ -54,6 +54,16 @@ On editor versions with the application menu, LSP commands are also available
 under **Tools > Language Server**, using their command predicates and assigned
 shortcuts. Older editor versions retain the command palette and keybindings.
 
+## Symbol Renaming
+
+Renames are previewed before applying. Checked locations in open documents are
+changed in the editor and left unsaved; files that are not open are updated on
+disk. If an open document changes or closes after the preview, its rename and
+related file operations are skipped. Run the rename again for the current text.
+
+Each location receives its server-provided replacement text. The preview
+currently displays one replacement for all locations, even when they differ.
+
 ## Document Symbols
 
 The **alt+s** symbol picker and the symbols tree share the

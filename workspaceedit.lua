@@ -59,8 +59,8 @@ end
 ---Sort edits by start, keeping the server's order for edits that start
 ---together, as the specification requires for inserts.
 ---@param edits lsp.protocol.TextEdit[] | lsp.protocol.AnnotatedTextEdit[] | lsp.protocol.InsertReplaceEdit[]
----@return table[] sorted_edits
-local function sort_edits_by_start(edits)
+---@return (lsp.protocol.TextEdit | lsp.protocol.AnnotatedTextEdit | lsp.protocol.InsertReplaceEdit)[] sorted_edits
+function workspaceedit.sort_text_edits(edits)
   local positioned = {}
   for index, text_edit in ipairs(edits) do
     local range = get_edit_range(text_edit)
@@ -76,7 +76,9 @@ local function sort_edits_by_start(edits)
     if a.character ~= b.character then return a.character < b.character end
     return a.index < b.index
   end)
-  return positioned
+  local sorted = {}
+  for index, item in ipairs(positioned) do sorted[index] = item.text_edit end
+  return sorted
 end
 
 ---Apply text edits from the last position to the first, because every
@@ -87,9 +89,9 @@ end
 ---@return boolean
 function workspaceedit.apply_text_edits(server, doc, edits)
   local ok = true
-  local sorted_edits = sort_edits_by_start(edits)
+  local sorted_edits = workspaceedit.sort_text_edits(edits)
   for i = #sorted_edits, 1, -1 do
-    ok = workspaceedit.apply_text_edit(server, doc, sorted_edits[i].text_edit)
+    ok = workspaceedit.apply_text_edit(server, doc, sorted_edits[i])
       and ok
   end
   return ok
