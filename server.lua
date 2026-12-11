@@ -11,6 +11,7 @@ local json = require "plugins.lsp.json"
 local util = require "plugins.lsp.util"
 local protocol = require "plugins.lsp.protocol"
 local transport = require "plugins.lsp.transport"
+local WorkProgress = require "plugins.lsp.workprogress"
 local Object = require "core.object"
 
 ---@alias lsp.server.protocolparams lsp.protocol.LSPArray | lsp.protocol.LSPObject
@@ -60,6 +61,7 @@ local Object = require "core.object"
 ---@field public response_list lsp.protocol.ResponseMessage[]
 ---@field public notification_list lsp.server.request[]
 ---@field public raw_list lsp.server.request[]
+---@field public work_progress lsp.workprogress
 ---@field public command table<integer, string>? 
 ---@field public write_fails integer
 ---@field public write_fails_before_shutdown integer
@@ -257,6 +259,7 @@ function Server:new(options)
   self.response_list = {}
   self.notification_list = {}
   self.raw_list = {}
+  self.work_progress = WorkProgress()
   self.command = options.command
   self.transport_kind = options.transport or "stdio"
   self.host = options.host
@@ -477,7 +480,7 @@ function Server:initialize(workspace, editor_name, editor_version)
           -- moniker = {dynamicRegistration = false} -- not supported
         },
         window = {
-          -- workDoneProgress = true,
+          workDoneProgress = true,
           -- showMessage = {},
           showDocument = { support = true }
         },
@@ -1171,18 +1174,13 @@ function Server:push_request(method, options)
   return true
 end
 
----Queue a client response to a server request which can be an error
----or a regular response, one of both. This may ignore new ones if
----the hit rate was reached.
+---Queue a response to a server request. Replies are not subject to the
+---outgoing request limit: dropping one can leave the server waiting forever.
 ---@param method string
----@param id integer
+---@param id integer | string
 ---@param result lsp.protocol.LSPAny
 ---@param error lsp.protocol.ResponseError|nil
 function Server:push_response(method, id, result, error)
-  if self:hitrate_reached("request") then
-    return
-  end
-
   if self.verbose then
     self:log("Adding response %s to %s", tostring(id), tostring(method))
   end
@@ -1637,6 +1635,7 @@ function Server:stop()
   self.notification_list = {}
   self.raw_list = {}
   self.running = false
+  self.work_progress.jobs = {}
 end
 
 ---Shutdown the server if not running or amount of write fails

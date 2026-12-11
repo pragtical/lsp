@@ -1644,6 +1644,50 @@ protocol.NotebookCellKind = {
 ---@field id string
 
 
+---Identifies a progress operation independently of JSON-RPC request IDs.
+---@alias lsp.protocol.ProgressToken integer | string
+
+---Kinds carried by work-done progress notifications.
+---@enum lsp.protocol.WorkDoneProgressKind
+protocol.WorkDoneProgressKind = {
+  Begin = "begin",
+  Report = "report",
+  End = "end",
+}
+
+---Parameters shared by generic progress notifications, including partial results.
+---@class lsp.protocol.ProgressParams
+---@field token lsp.protocol.ProgressToken
+---@field value lsp.protocol.LSPAny
+
+---Starts a work-done progress operation.
+---@class lsp.protocol.WorkDoneProgressBegin
+---@field kind "begin"
+---@field title string
+---@field cancellable? boolean
+---@field message? string
+---@field percentage? uinteger Percentage in the range 0 to 100
+
+---Updates an ongoing work-done progress operation.
+---@class lsp.protocol.WorkDoneProgressReport
+---@field kind "report"
+---@field cancellable? boolean
+---@field message? string
+---@field percentage? uinteger Percentage in the range 0 to 100
+
+---Completes a work-done progress operation.
+---@class lsp.protocol.WorkDoneProgressEnd
+---@field kind "end"
+---@field message? string
+
+---Requests a server-initiated progress operation. The response result is null.
+---@class lsp.protocol.WorkDoneProgressCreateParams
+---@field token lsp.protocol.ProgressToken
+
+---Allows a server to report work-done progress for a client request.
+---@class lsp.protocol.WorkDoneProgressParams
+---@field workDoneToken? lsp.protocol.ProgressToken
+
 ---Generic work done progress options.
 ---@class lsp.protocol.WorkDoneProgressOptions
 ---@field workDoneProgress? boolean
