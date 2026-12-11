@@ -1004,6 +1004,12 @@ function lsp.get_workspace_settings(server, workspace)
             local settings_json = file:read("*a")
             settings_new = json.decode(settings_json)
             file:close()
+            if settings_new == false and json.last_error() ~= "" then
+              core.warn(
+                "LSP: ignored %s/.pragtical_lsp.json: %s",
+                path, json.last_error()
+              )
+            end
           end
         end
 
