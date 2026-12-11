@@ -2479,8 +2479,12 @@ function lsp.request_document_format(doc, on_save)
       if not indent_confirmed then
         indent_type, indent_size = config.tab_type, config.indent_size
       end
+      local function clear_formatting()
+        if on_save then doc.lsp_formatting = nil end
+      end
       if on_save then doc.lsp_formatting = true end
-      server:push_request('textDocument/formatting', {
+      local change_id = doc:get_change_id()
+      local queued = server:push_request('textDocument/formatting', {
         params = {
           textDocument = {
             uri = util.touri(core.project_absolute_path(doc.filename)),
@@ -2493,22 +2497,29 @@ function lsp.request_document_format(doc, on_save)
             trimFinalNewlines = trim_newlines
           }
         },
+        on_expired = clear_formatting,
         callback = function(server, response)
           if response.error and response.error.message then
             log(server, "Error formatting: " .. response.error.message)
+          elseif doc:get_change_id() ~= change_id then
+            log(server, "Formatting skipped: the document changed meanwhile")
           elseif response.result and #response.result > 0 then
             ---@cast response.result lsp.protocol.TextEdit[]
-            workspaceedit.apply_text_edits(server, doc, response.result)
-            log(server, "Formatted document")
-            if on_save then
-              doc:save(doc.filename, doc.abs_filename)
+            if workspaceedit.apply_text_edits(server, doc, response.result) then
+              log(server, "Formatted document")
+              if on_save then
+                doc:save(doc.filename, doc.abs_filename)
+              end
+            else
+              log(server, "Could not apply formatting edits")
             end
           else
             log(server, "Formatting not required")
           end
-          if on_save then doc.lsp_formatting = nil end
+          clear_formatting()
         end
       })
+      if not queued then clear_formatting() end
       format_executed = true
       break
     end
