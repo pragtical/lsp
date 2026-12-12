@@ -125,8 +125,8 @@ lspconfig.ccls = add_lsp {
   },
   file_patterns = {
     "%.c$", "%.h$", "%.inl$", "%.cpp$", "%.hpp$",
-    "%.cc$", "%.C$", "%.cxx$", "%.c++$", "%.hh$",
-    "%.H$", "%.hxx$", "%.h++$", "%.objc$", "%.objcpp$"
+    "%.cc$", "%.C$", "%.cxx$", "%.c%+%+$", "%.hh$",
+    "%.H$", "%.hxx$", "%.h%+%+$", "%.objc$", "%.objcpp$"
   },
   command = { "ccls" },
   verbose = false
@@ -147,8 +147,8 @@ lspconfig.clangd = add_lsp {
   },
   file_patterns = {
     "%.c$", "%.h$", "%.inl$", "%.cpp$", "%.hpp$",
-    "%.cc$", "%.C$", "%.cxx$", "%.c++$", "%.hh$",
-    "%.H$", "%.hxx$", "%.h++$", "%.objc$", "%.objcpp$"
+    "%.cc$", "%.C$", "%.cxx$", "%.c%+%+$", "%.hh$",
+    "%.H$", "%.hxx$", "%.h%+%+$", "%.objc$", "%.objcpp$"
   },
   command = { "clangd", "--background-index" },
   verbose = false
@@ -194,13 +194,17 @@ lspconfig.crystalline = add_lsp {
 
 ---# vscode-css-languageserver
 --- __Status__: Works
---- __Site__: https://github.com/vscode-langservers/vscode-css-languageserver-bin
---- __Installation__: `npm install -g vscode-css-languageserver-bin`
+--- __Site__: https://github.com/hrsh7th/vscode-langservers-extracted
+--- __Installation__: `npm install -g vscode-langservers-extracted`
 ---                   or `pacman -S vscode-css-languageserver`
 lspconfig.cssls = add_lsp {
   name = "css-languageserver",
-  language = "css",
-  file_patterns = { "%.css$", "%.less$", "%.sass$" },
+  language = {
+    { id = "scss", pattern = "%.scss$" },
+    { id = "less", pattern = "%.less$" },
+    { id = "css",  pattern = "%.css$"  },
+  },
+  file_patterns = { "%.css$", "%.scss$", "%.less$" },
   command = {
     {
       'vscode-css-languageserver',
@@ -322,12 +326,25 @@ lspconfig.elmls = add_lsp {
 ---# Erlang
 --- __Status__: Untested
 --- __Site__: https://github.com/erlang-ls/erlang_ls
---- __Installation__: ?
+--- __Installation__: https://github.com/erlang-ls/erlang_ls#installation
+--- __Note__: The project is unmaintained; it recommends ELP, below.
 lspconfig.erlangls = add_lsp {
   name = "erlangls",
   language = "erlang",
   file_patterns = { "%.erl$", "%.hrl$" },
-  command = { 'Erlang', 'LS', '-t', 'stdio' },
+  command = { 'erlang_ls' },
+  verbose = false
+}
+
+---# Erlang Language Platform
+--- __Status__: Untested
+--- __Site__: https://whatsapp.github.io/erlang-language-platform/
+--- __Installation__: https://whatsapp.github.io/erlang-language-platform/docs/get-started/install/
+lspconfig.elp = add_lsp {
+  name = "elp",
+  language = "erlang",
+  file_patterns = { "%.erl$", "%.hrl$" },
+  command = { 'elp', 'server' },
   verbose = false
 }
 
@@ -431,7 +448,7 @@ lspconfig.glsl_analyzer = add_lsp {
 ---# gopls
 --- __Status__: Works
 --- __Site__: https://pkg.go.dev/golang.org/x/tools/gopls
---- __Installation__: `go get -u golang.org/x/tools/gopls`
+--- __Installation__: `go install golang.org/x/tools/gopls@latest`
 lspconfig.gopls = add_lsp {
   name = "gopls",
   language = "go",
@@ -475,8 +492,8 @@ lspconfig.hls = add_lsp {
 
 ---# vscode-html-languageserver
 --- __Status__: Works
---- __Site__: https://github.com/vscode-langservers/vscode-html-languageserver-bin
---- __Installation__: `npm install --global vscode-html-languageserver-bin`
+--- __Site__: https://github.com/hrsh7th/vscode-langservers-extracted
+--- __Installation__: `npm install --global vscode-langservers-extracted`
 ---                   or `pacman -S vscode-html-languageserver`
 lspconfig.html = add_lsp {
   name = "html-languageserver",
@@ -534,13 +551,16 @@ lspconfig.metals = add_lsp {
 
 ---# vscode-json-languageserver
 --- __Status__: Works
---- __Site__: https://www.npmjs.com/package/vscode-json-languageserver
---- __Installation__: `npm install -g vscode-json-languageserver`
+--- __Site__: https://github.com/hrsh7th/vscode-langservers-extracted
+--- __Installation__: `npm install -g vscode-langservers-extracted`
 ---                   or `pacman -S vscode-json-languageserver`
 lspconfig.jsonls = add_lsp {
   name = "json-languageserver",
-  language = "json",
-  file_patterns = { "%.c?json$" },
+  language = {
+    { id = "jsonc", pattern = "%.jsonc$" },
+    { id = "json",  pattern = "%.json$"  },
+  },
+  file_patterns = { "%.jsonc?$" },
   command = {
     {
       'vscode-json-languageserver',
@@ -934,8 +954,8 @@ lspconfig.sqlls = add_lsp {
 
 ---# lua-language-server
 --- __Status__: Works
---- __Site__: https://github.com/sumneko/lua-language-server
---- __Installation__: https://github.com/sumneko/lua-language-server/wiki/Build-and-Run-(Standalone)
+--- __Site__: https://github.com/LuaLS/lua-language-server
+--- __Installation__: https://luals.github.io/#other-install
 lspconfig.sumneko_lua = add_lsp {
   name = "lua-language-server",
   language = "lua",
@@ -1070,7 +1090,10 @@ lspconfig.tinymist = add_lsp {
 --- __Note__: Rust has to be installed
 lspconfig.texlab = add_lsp {
   name = "texlab",
-  language = "latex",
+  language = {
+    { id = "bibtex", pattern = "%.bib$" },
+    { id = "latex",  pattern = "."      },
+  },
   file_patterns = { "%.tex$", "%.bib$" , "%.dtx$", "%.sty$", "%.ins$", "%.cls$" },
   command = { 'texlab' }
 }
@@ -1101,18 +1124,6 @@ lspconfig.tsserver = add_lsp {
   },
   file_patterns = { "%.jsx?$", "%.[cm]js$", "%.tsx?$" },
   command = { 'typescript-language-server', '--stdio' },
-  verbose = false
-}
-
----# V
---- __Status__: Works
---- __Site__: https://github.com/vlang/v-analyzer
---- __Installation__: https://github.com/vlang/v-analyzer?tab=readme-ov-file#installation
-lspconfig.v_analyzer = add_lsp {
-  name = "v-analyzer",
-  language = "v",
-  file_patterns = { "%.vv?$", "%.vsh$" },
-  command = { "v-analyzer", "--stdio" },
   verbose = false
 }
 
