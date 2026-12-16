@@ -213,6 +213,12 @@ lspconfig.cssls = add_lsp {
     },
     '--stdio'
   },
+  -- The CSS server expects a settings object, not null, for each language.
+  settings = {
+    css = {},
+    scss = {},
+    less = {}
+  },
   fake_snippets = true,
   verbose = false
 }
@@ -326,7 +332,7 @@ lspconfig.elmls = add_lsp {
 ---# Erlang
 --- __Status__: Untested
 --- __Site__: https://github.com/erlang-ls/erlang_ls
---- __Installation__: https://github.com/erlang-ls/erlang_ls#installation
+--- __Installation__: https://github.com/erlang-ls/erlang_ls#quickstart
 --- __Note__: The project is unmaintained; it recommends ELP, below.
 lspconfig.erlangls = add_lsp {
   name = "erlangls",

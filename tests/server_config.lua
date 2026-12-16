@@ -1,5 +1,6 @@
 local test = require "core.test"
 local common = require "core.common"
+local json = require "plugins.lsp.json"
 local Server = require "plugins.lsp.server"
 local lspconfig = require "plugins.lsp.config"
 
@@ -26,6 +27,13 @@ test.describe("LSP server definitions", function()
     test.equal(language_id("cssls", "site.scss"), "scss")
     test.equal(language_id("cssls", "site.less"), "less")
     test.ok(handles("cssls", "site.scss"), "the CSS server skips .scss")
+  end)
+
+  test.test("CSS validation gets settings objects instead of null", function()
+    local settings = lspconfig.cssls.get_options().settings or {}
+    for _, language in ipairs({ "css", "scss", "less" }) do
+      test.equal(json.encode(settings[language]), "{}", language)
+    end
   end)
 
   test.test("the JSON server sends JSON with comments as jsonc", function()
