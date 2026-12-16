@@ -715,7 +715,7 @@ function Server:process_requests()
   for index, request in ipairs(self.request_list) do
     -- Initialization may wait for the user to answer a server question.
     if request.id == 1 and self.pending_message_requests > 0 then
-      request.timestamp = os.time() + (request.timeout or 1)
+      request.timestamp = os.time() + (request.timeout or Server.DEFAULT_TIMEOUT)
     end
     if request.times_sent > 0 and request.timestamp < os.time() then
       if request.id ~= 1 then -- Initialize request may take some time
@@ -766,7 +766,7 @@ function Server:process_requests()
       end
 
       if written then
-        request.timestamp = os.time() + (request.timeout or 1)
+        request.timestamp = os.time() + (request.timeout or Server.DEFAULT_TIMEOUT)
         request.times_sent = 1
         self.write_fails = 0
         return request
