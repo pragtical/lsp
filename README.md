@@ -197,7 +197,7 @@ lsp.add_server {
   -- Name of server
   name = "intelephense",
   -- Main language
-  language = "PHP",
+  language = "php",
   -- If the server supports multiple languages:
   -- language = {
   --   { id = "javascript", pattern = "%.js$" },
