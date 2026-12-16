@@ -77,6 +77,10 @@ local Object = require "core.object"
 ---@field public custom_capabilities lsp.protocol.client.ClientCapabilities | lsp.protocol.LSPObject | nil
 ---@field public yield_on_reads boolean
 ---@field public running boolean
+---@field public writing? boolean A frame is being sent, possibly suspended on a partial write.
+---@field public stopped? boolean
+---@field public fatal_error boolean
+---@field public incremental_changes boolean
 ---@field public shutdown_reason string | nil
 ---@field public restarts_count integer
 ---@field public max_restarts integer
@@ -518,10 +522,14 @@ function Server:initialize(workspace, editor_name, editor_version)
           )
         end
 
-        while not server:notify('initialized') do end -- required by protocol
+        if not server:notify('initialized') then
+          server:shutdown_if_needed()
+          return
+        end
 
         -- We wait a few seconds to prevent initialization issues
         coroutine.yield(3)
+        if server.stopped then return end
         server.initialized = true;
         server:send_event_signal("initialized", server, result)
       end
@@ -573,7 +581,7 @@ function Server:notify(method, params)
     params = params or {}
   }
 
-  local data = json.encode(message)
+  local data = json.encode(message, false, true)
 
   if self.verbose then
     self:log("Sending notification:\n%s", util.jsonprettify(data))
@@ -650,65 +658,27 @@ end
 
 ---Sends one of the queued notifications.
 function Server:process_notifications()
-  if not self.initialized then return end
-  local ready, pending = self:update_transport()
-  if pending or not ready then return end
+  if not self.initialized or self.writing then return end
+  if not self:update_transport() then return end
+  local request = self.notification_list[1]
+  if not request or request.sending then return end
 
-  -- Clone table as we remove elements while iterating it
-  local notifications = {}
-  for index, request in ipairs(self.notification_list) do
-    notifications[index] = request
+  request.sending = true
+  local params = request.params
+  if type(params) == "function" then params = params() end
+  if not self:notify(request.method, params) then
+    self:shutdown_if_needed()
+    return
   end
-
-  for index, request in ipairs(notifications) do
-    request.sending = true
-    if type(request.params) == "function" then
-      request.params = request.params()
-    end
-    local message = {
-      jsonrpc = '2.0',
-      method = request.method,
-      params = request.params or {}
-    }
-
-    local data = json.encode(message)
-
-    if self.verbose then
-        self:log(
-          "Sending notification '%s':\n%s",
-          request.method,
-          util.jsonprettify(data)
-        )
-    end
-
-    local written, errmsg = self:write_request(data)
-
-    if self.verbose then
-      if not written then
-        self:log(
-          "Failed sending notification '%s' with error: %s",
-          request.method,
-          errmsg or "unknown"
-        )
-      end
-    end
-
-    if written then
-      if request.callback then
-        request.callback(self)
-      end
-      table.remove(self.notification_list, index)
-      self.write_fails = 0
-      return request
-    else
-      self:shutdown_if_needed()
-      return
-    end
-  end
+  table.remove(self.notification_list, 1)
+  self.write_fails = 0
+  if request.callback then request.callback(self) end
+  return request
 end
 
 ---Sends one of the queued client requests and expires timed out ones.
 function Server:process_requests()
+  if self.writing then return end
   local ready, pending = self:update_transport()
   if pending or not ready then return nil end
   local remove_request = nil
@@ -746,7 +716,9 @@ function Server:process_requests()
 
       local data = json.encode(message)
 
+      request.sending = true
       local written, errmsg = self:write_request(data)
+      request.sending = false
 
       if self.verbose then
         if written then
@@ -829,6 +801,7 @@ end
 
 ---Sends all queued client responses to server.
 function Server:process_client_responses()
+  if self.writing then return end
   -- Servers can ask window/showMessageRequest before initialize completes.
   local ready, pending = self:update_transport()
   if pending or not ready then return end
@@ -880,7 +853,7 @@ end
 ---because of not flushing the stderr (especially true of clangd).
 ---@param log_errors boolean
 function Server:process_errors(log_errors)
-  self:update_transport()
+  if not self:update_transport() then return end
   local errors = self:read_errors(0)
 
   if #errors > 0 and log_errors then
@@ -890,123 +863,77 @@ function Server:process_errors(log_errors)
   return errors
 end
 
----Sends raw data to the server process and ensures that all of it is written
----if no errors occur, otherwise it returns false and the error message. Notice
----that this function can perform yielding when ran inside of a coroutine.
+local write_chunk_size = 64 * 1024
+local write_timeout = 60
+
+---Keep the frame and offset on the writer coroutine until every byte is
+---accepted. Restarting a partially written frame corrupts the JSON-RPC stream.
 ---@param data string
+---@param chunk_size? integer
 ---@return boolean sent
 ---@return string? errmsg
-function Server:send_data(data)
-  local failures, data_len = 0, #data
-  local written, errmsg = self.transport:write(data)
-  local total_written = written or 0
-  local co, is_main = coroutine.running()
-  local co_running = (not is_main and co) and true or false
-
-  while total_written < data_len and not errmsg do
-    written, errmsg = self.transport:write(data:sub(total_written + 1))
-    total_written = total_written + (written or 0)
-
-    if (not written or written <= 0) and not errmsg then
-      failures = failures + 1
-      if failures > 19 then -- after ~1000ms we error out
-        errmsg = "maximum amount of consecutive failures reached"
-        break
-      end
-
-      if co_running then
-        -- with each consecutive fail the yield timeout is increased by 5ms
-        coroutine.yield((failures * 5) / 1000)
-      end
+function Server:send_data(data, chunk_size)
+  if self.writing or self.stopped then return false, "writer unavailable" end
+  self.writing = true
+  chunk_size = chunk_size or write_chunk_size
+  local offset, retries = 0, 0
+  local chunk
+  local yieldable = coroutine.isyieldable()
+  local last_progress = system.get_time()
+  local deadline = last_progress + 0.002
+  while offset < #data do
+    chunk = chunk or data:sub(offset + 1, offset + chunk_size)
+    local written, err = self.transport:write(chunk)
+    local now = system.get_time()
+    if written and written > 0 then
+      offset = offset + written
+      chunk = nil
+      last_progress, retries = now, 0
     else
-      failures = 0
+      retries = retries + 1
+      -- The editor's writer can always yield. Synchronous callers (e.g.
+      -- exit) must not spin on a blocked pipe while shutting down.
+      if err or now - last_progress >= write_timeout or (not yieldable and retries > 1) then
+        self.writing = false
+        self.fatal_error = true
+        if not self.initialized then self.max_restarts = 1 end
+        self.shutdown_reason = err or "transport write timed out"
+        return false, self.shutdown_reason
+      end
+    end
+    if yieldable and offset < #data and (retries > 0 or now >= deadline) then
+      coroutine.yield(math.min(retries + 1, 10) / 1000)
+      if self.stopped then return false, "transport stopped" end
+      deadline = system.get_time() + 0.002
     end
   end
-
-  if errmsg then
-    self:log("Error sending data: '%s'\n%s", errmsg, data)
-  end
-
-  return total_written == data_len, errmsg
+  self.writing = false
+  return true
 end
 
----Send one of the queued chunks of raw data to lsp server which are
----usually huge, like the textDocument/didOpen notification.
+---Send one queued raw message using bounded writes.
 function Server:process_raw()
-  if not self.initialized then return end
-  local ready, pending = self:update_transport()
-  if pending then return end
+  if not self.initialized or self.writing then return end
+  if not self:update_transport() then return end
+  -- Wait for initialization traffic before sending large messages.
+  if #self.notification_list > 0 or #self.request_list > 0
+    or #self.response_list > 0 then return end
 
-  -- Wait until everything else is processed to prevent initialization issues
-  if
-    #self.notification_list > 0
-    or
-    #self.request_list > 0
-    or
-    #self.response_list > 0
-  then
+  local raw = self.raw_list[1]
+  if not raw or raw.sending then return end
+  raw.sending = true
+  local data = raw.raw_data
+  if type(data) == "function" then data = data() end
+  if not self:write_request(data, 10 * 1024) then
+    self:shutdown_if_needed()
     return
   end
 
-  if not ready then
-    self.raw_list = {}
-    return
-  end
-
-  local sent = false
-  for index, raw in ipairs(self.raw_list) do
-    raw.sending = true
-    if type(raw.raw_data) == "function" then
-      raw.raw_data = raw.raw_data()
-    end
-
-    -- first send the header
-    if
-      not self:send_data(string.format(
-        'Content-Length: %d\r\n\r\n', #raw.raw_data
-      ))
-    then
-      break
-    end
-
-    if self.verbose then
-      self:log("Raw header written")
-    end
-
-    -- send content in chunks
-    local chunks = 10 * 1024
-    raw.raw_data = raw.raw_data
-
-    while #raw.raw_data > 0 do
-      if #raw.raw_data > chunks then
-        -- TODO: perform proper error handling
-        self:send_data(raw.raw_data:sub(1, chunks))
-        raw.raw_data = raw.raw_data:sub(chunks+1)
-      else
-        -- TODO: perform proper error handling
-        self:send_data(raw.raw_data)
-        raw.raw_data = ""
-      end
-
-      self.write_fails = 0
-
-      coroutine.yield(0.001)
-    end
-
-    if self.verbose then
-      self:log("Raw content written")
-    end
-
-    if raw.callback then
-      raw.callback(self, raw)
-    end
-
-    table.remove(self.raw_list, index)
-    sent = true
-    break
-  end
-
-  if sent then collectgarbage("collect") end
+  self.write_fails = 0
+  coroutine.yield(0.001)
+  if self.stopped then return end
+  table.remove(self.raw_list, 1)
+  if raw.callback then raw.callback(self, raw) end
 end
 
 ---Help controls the amount of requests sent to the lsp server per second
@@ -1126,7 +1053,7 @@ function Server:push_request(method, options)
   if options.overwrite then
     for _, request in ipairs(self.request_list) do
       if request.method == method then
-        if request.times_sent > 0 then
+        if request.sending or request.times_sent > 0 then
           request.overwritten = true
           break
         else
@@ -1243,6 +1170,7 @@ end
 ---@return boolean ready
 ---@return boolean pending
 function Server:update_transport()
+  if self.stopped then return false, false end
   self.transport:update()
 
   if self.transport.startup_error then
@@ -1389,7 +1317,8 @@ function Server:read_responses(timeout)
 
   if #responses > 0 then
     for index, data in ipairs(responses) do
-      local json_data = json.decode(data)
+      local json_data = json.decode(data, true)
+      if self.stopped then return false end
       if json_data ~= false then
         responses[index] = json_data
       else
@@ -1458,9 +1387,10 @@ end
 
 ---Try to send a request to a server in a specific amount of time.
 ---@param data lsp.server.protocolmessage | string Table or string with the json request
+---@param chunk_size? integer
 ---@return boolean written
 ---@return string? errmsg
-function Server:write_request(data)
+function Server:write_request(data, chunk_size)
   if not self.transport:is_running() then
     return false
   end
@@ -1469,13 +1399,14 @@ function Server:write_request(data)
     data = json.encode(data)
   end
 
-  -- WARNING: send_data performs yielding which can pontentially cause a
-  -- race condition, in case of future issues this may be the root cause.
-  return self:send_data(string.format(
-    'Content-Length: %d\r\n\r\n%s',
-    #data,
-    data
-  ))
+  local header = string.format('Content-Length: %d\r\n\r\n', #data)
+  -- Avoid another document-sized copy for messages that span writes.
+  if #data > (chunk_size or write_chunk_size) then
+    local sent, err = self:send_data(header)
+    if not sent then return false, err end
+    return self:send_data(data, chunk_size)
+  end
+  return self:send_data(header .. data, chunk_size)
 end
 
 function Server:log(message, ...)
@@ -1633,6 +1564,9 @@ end
 
 ---Kills the server process and deinitialize the server object state.
 function Server:stop()
+  self.stopped = true
+  self.writing = false
+  self.read_responses_coroutine = nil
   self.initialized = false
   if self.transport then
     self.transport:stop()
@@ -1650,12 +1584,9 @@ end
 ---Shutdown the server if not running or amount of write fails
 ---reached the maximum allowed.
 function Server:shutdown_if_needed()
-  if
-    self.write_fails >= self.write_fails_before_shutdown
-    or
-    not self.transport:is_running()
-    or
-    self.fatal_error
+  if self.stopped then return end
+  if self.fatal_error or not self.transport:is_running()
+    or self.write_fails >= self.write_fails_before_shutdown
   then
     self:stop()
     self:on_shutdown()
@@ -1671,6 +1602,8 @@ end
 
 ---Sends a shutdown notification to lsp and then stop it.
 function Server:exit()
+  if self.stopped then return end
+  if self.writing then return self:stop() end
   self.initialized = false
 
   -- Send shutdown request
@@ -1681,10 +1614,9 @@ function Server:exit()
     params = {}
   }
 
-  self:write_request(json.encode(message))
-
-  -- send exit notification
-  self:notify('exit')
+  if self:write_request(message) then
+    self:notify('exit')
+  end
 
   self:stop()
 end

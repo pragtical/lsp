@@ -55,6 +55,15 @@ local snippets_found, snippets = pcall(require, "plugins.snippets")
 ---@field range lsp.protocol.Range
 ---@field text string
 
+---@class lsp.plugin.changebatch
+---@field first integer First touched line, one-based
+---@field tail integer Number of untouched lines after the last edit
+---@field original_lines integer
+---@field full boolean
+---@field combined? boolean
+---@field queued? boolean
+---@field completion? boolean
+
 ---@class lsp.plugin.positionparams : lsp.protocol.TextDocumentPositionParams
 ---@field context? lsp.protocol.CompletionContext | { includeDeclaration: boolean }
 ---@field newName? string
@@ -800,9 +809,7 @@ local function autocomplete_onselect(index, item)
         local char = dv.doc:get_char(line, col-1)
         local char_prev = dv.doc:get_char(line, col-2)
         if char:match("%p") or (char == " " and char_prev:match("%p")) then
-          if not util.table_empty(dv.doc.lsp_changes) then
-            lsp.update_document(dv.doc, true)
-          else
+          if not lsp.update_document(dv.doc, true) then
             lsp.request_completion(dv.doc, line, col, true)
           end
         end
@@ -940,9 +947,9 @@ end
 ---@return table active_servers
 function lsp.get_active_servers(filename, initialized)
   local servers = {}
-  for name, server in pairs(lsp.servers) do
-    local running = lsp.servers_running[name]
-    if running
+  for name, running in pairs(lsp.servers_running) do
+    local server = lsp.servers[name]
+    if server
       and (not initialized or (running.initialized and running.capabilities))
       and common.match_pattern(filename, server.file_patterns)
     then
@@ -1075,7 +1082,7 @@ function lsp.start_server(filename, project_directory)
           client.yield_on_reads = config.plugins.lsp.more_yielding
 
           lsp.servers_running[name] = client
-          start_server_polling()
+          start_server_polling(client)
 
           -- We overwrite the default log function to log messages on pragtical
           function client:log(message, ...)
@@ -1399,6 +1406,14 @@ function lsp.get_hovered_location(x, y)
   end
 end
 
+---Encode large document notifications on the transport worker.
+---@param method string
+---@param params lsp.server.protocolparams
+---@return string
+local function encode_document_message(method, params)
+  return json.encode({ jsonrpc = "2.0", method = method, params = params }, false, true)
+end
+
 ---Send notification to applicable LSP servers that a document was opened
 ---@param doc core.doc
 function lsp.open_document(doc)
@@ -1422,48 +1437,30 @@ function lsp.open_document(doc)
           server.exit_timer:stop()
           server.exit_timer = nil
         end
-        if file_info.size / 1024 <= 50 then
-          -- file size is in range so push the notification as usual.
-          server:push_notification('textDocument/didOpen', {
-            params = {
-              textDocument = {
-                uri = util.touri(doc_path),
-                languageId = server:get_language_id(doc),
-                version = doc.clean_change_id,
-                text = table.concat(doc.lines)
-              }
-            },
-            callback = function() doc.lsp_open = true end
-          })
-        else
-          -- big files too slow for json encoder, also sending a huge file
-          -- without yielding would stall the ui, and some lsp servers have
-          -- issues with receiving big files in a single chunk.
-          local text = table.concat(doc.lines)
-            :gsub('\\', '\\\\'):gsub("\n", "\\n"):gsub("\r", "\\r")
-            :gsub("\t", "\\t"):gsub('"', '\\"'):gsub('\b', '\\b')
-            :gsub('\f', '\\f')
+        local method = "textDocument/didOpen"
+        local large = file_info.size > 50 * 1024
+        doc.lsp_version = doc.lsp_version or doc.clean_change_id
+        local params = { textDocument = {
+          uri = util.touri(doc_path),
+          languageId = server:get_language_id(doc),
+          version = doc.lsp_version,
+          text = table.concat(doc.lines)
+        } }
+        local function opened()
+          doc.lsp_open = true
+          -- Send edits that arrived after we took the opening snapshot.
+          lsp.update_document(doc)
+          if large then log(server, "Big file '%s' ready for completion!", doc.filename) end
+        end
 
-          server:push_raw("textDocument/didOpen", {
-            raw_data = '{\n'
-            .. '"jsonrpc": "2.0",\n'
-            .. '"method": "textDocument/didOpen",\n'
-            .. '"params": {\n'
-            .. '"textDocument": {\n'
-            .. '"uri": "'..util.touri(doc_path)..'",\n'
-            .. '"languageId": "'..server:get_language_id(doc)..'",\n'
-            .. '"version": '..doc.clean_change_id..',\n'
-            .. '"text": "'..text..'"\n'
-            .. '}\n'
-            .. '}\n'
-            .. '}\n',
-            callback = function(server)
-              doc.lsp_open = true
-              log(server, "Big file '%s' ready for completion!", doc.filename)
-            end
+        if large then
+          server:push_raw(method, {
+            raw_data = function() return encode_document_message(method, params) end,
+            callback = opened
           })
-
           log(server, "Processing big file '%s'...", doc.filename)
+        else
+          server:push_notification(method, { params = params, callback = opened })
         end
       else
         doc.lsp_open = true
@@ -1483,38 +1480,18 @@ function lsp.save_document(doc)
       local server = lsp.servers_running[name]
       local save = server.capabilities.textDocumentSync.save
       if save then
-        -- Send document content only if required by lsp server
+        local method = "textDocument/didSave"
+        local params = {
+          textDocument = { uri = util.touri(core.project_absolute_path(doc.filename)) }
+        }
         if save.includeText then
-          -- If save should include file content then raw is faster for
-          -- huge files that would take too much to encode.
-          local text = table.concat(doc.lines)
-            :gsub('\\', '\\\\'):gsub("\n", "\\n"):gsub("\r", "\\r")
-            :gsub("\t", "\\t"):gsub('"', '\\"'):gsub('\b', '\\b')
-            :gsub('\f', '\\f')
-
-          server:push_raw("textDocument/didSave", {
-            raw_data = '{\n'
-            .. '"jsonrpc": "2.0",\n'
-            .. '"method": "textDocument/didSave",\n'
-            .. '"params": {\n'
-            .. '"textDocument": {\n'
-            .. '"uri": "'..util.touri(core.project_absolute_path(doc.filename))..'"\n'
-            .. '},\n'
-            .. '"text": "'..text..'"\n'
-            .. '}\n'
-            .. '}\n'
+          params.text = table.concat(doc.lines)
+          server:push_raw(method, {
+            raw_data = function() return encode_document_message(method, params) end
           })
         else
-          server:push_notification('textDocument/didSave', {
-            params = {
-              textDocument = {
-                uri = util.touri(core.project_absolute_path(doc.filename))
-              }
-            }
-          })
+          server:push_notification(method, { params = params })
         end
-
-        ::continue::
       end
     end
   end
@@ -1564,84 +1541,78 @@ local function request_signature_completion(doc)
   end
 end
 
+---Queue once per document and server. Subsequent edits extend the batch
+---until the writer takes its snapshot, even if the transport is busy.
+---@param doc core.doc
+---@param server lsp.server
+---@param batch lsp.plugin.changebatch
+local function queue_changes(doc, server, batch)
+  local uri = util.touri(doc.abs_filename)
+  local version
+  local function snapshot()
+    version = doc.lsp_version
+    local changes = doc.lsp_changes[server]
+    doc.lsp_changes[server] = nil
+    changes.batch = nil
+    if batch.full then
+      changes = { { text = table.concat(doc.lines) } }
+    elseif batch.combined then
+      -- didOpen includes the final newline, so even at EOF the next
+      -- line's column zero is a valid exclusive end position.
+      changes = { {
+        range = {
+          start = { line = batch.first - 1, character = 0 },
+          ["end"] = { line = batch.original_lines - batch.tail, character = 0 }
+        },
+        text = table.concat(doc.lines, "", batch.first, #doc.lines - batch.tail)
+      } }
+    end
+    return {
+      textDocument = { uri = uri, version = version },
+      contentChanges = changes
+    }
+  end
+
+  local function completed()
+    if batch.completion and doc.lsp_version == version then
+      request_signature_completion(doc)
+    end
+  end
+
+  batch.queued = true
+  if batch.full then
+    server:push_raw("textDocument/didChange:" .. uri, {
+      overwrite = true,
+      raw_data = function()
+        return encode_document_message("textDocument/didChange", snapshot())
+      end,
+      callback = completed
+    })
+  else
+    server:push_notification("textDocument/didChange", {
+      overwrite = true, overwrite_key = uri,
+      params = snapshot, callback = completed
+    })
+  end
+end
+
 ---Send document updates to applicable running LSP servers.
 ---@param doc core.doc
 ---@param request_completion? boolean
+---@return boolean pending
 function lsp.update_document(doc, request_completion)
-  if not doc.lsp_open or not doc.lsp_changes or util.table_empty(doc.lsp_changes) then
-    return
-  end
-
-  for _, name in pairs(lsp.get_active_servers(doc.filename, true)) do
+  if not doc.lsp_open or not doc.lsp_changes then return false end
+  local pending = false
+  for _, name in ipairs(lsp.get_active_servers(doc.filename, true)) do
     local server = lsp.servers_running[name]
-    if not doc.lsp_changes[server] or #doc.lsp_changes[server] <= 0 then
-      goto continue
+    local changes = doc.lsp_changes[server]
+    if changes then
+      pending = true
+      changes.batch.completion = request_completion
+      if not changes.batch.queued then queue_changes(doc, server, changes.batch) end
     end
-    local sync_kind = server.capabilities.textDocumentSync.change
-    if sync_kind ~= protocol.TextDocumentSyncKind.None then
-      local completion_callback = nil
-      if request_completion then
-        completion_callback = function() request_signature_completion(doc) end
-      end
-
-      if
-        sync_kind == protocol.TextDocumentSyncKind.Full
-        and
-        not server.incremental_changes
-      then
-        local uri = util.touri(doc.abs_filename)
-        local version
-        -- Full-sync servers need only the latest snapshot. Build it in the
-        -- background sender, instead of encoding the buffer on each keystroke.
-        server:push_raw("textDocument/didChange:" .. uri, {
-          overwrite = true,
-          raw_data = function()
-            version = doc.lsp_version
-            local data = json.encode {
-              jsonrpc = "2.0",
-              method = "textDocument/didChange",
-              params = {
-                textDocument = { uri = uri, version = version },
-                contentChanges = { { text = table.concat(doc.lines) } }
-              }
-            }
-            -- Detach only the changes in this snapshot. Edits made while its
-            -- chunks are being sent belong to the next queued update.
-            doc.lsp_changes[server] = nil
-            return data
-          end,
-          callback = function()
-            if completion_callback and doc.lsp_version == version then
-              completion_callback()
-            end
-          end
-        })
-      else
-        local uri = util.touri(doc.abs_filename)
-        local version
-        server:push_notification('textDocument/didChange', {
-          overwrite = true,
-          overwrite_key = uri,
-          params = function()
-            version = doc.lsp_version
-            local changes = doc.lsp_changes[server]
-            -- Detach before writing, which may yield while new edits arrive.
-            doc.lsp_changes[server] = nil
-            return {
-              textDocument = { uri = uri, version = version },
-              contentChanges = changes
-            }
-          end,
-          callback = function()
-            if completion_callback and doc.lsp_version == version then
-              completion_callback()
-            end
-          end
-        })
-      end
-    end
-    ::continue::
   end
+  return pending
 end
 
 --- Enable or disable diagnostic messages
@@ -2695,69 +2666,39 @@ function lsp.goto_symbol(doc, line, col, implementation)
   end
 end
 
---
--- Thread to process server requests and responses
--- without blocking entirely the editor.
---
----Start one transport worker while language servers are running.
-start_server_polling = function()
-  if core.threads[lsp] or not next(lsp.servers_running) then return end
+---Keep reading stdout and stderr while a write is suspended. Each server
+---has its own worker so a busy transport cannot hold up another server.
+---@param server lsp.server
+start_server_polling = function(server)
   core.add_background_thread(function()
-    while next(lsp.servers_running) do
-      local servers_running = false
-      for _,server in pairs(lsp.servers_running) do
-        -- Send raw data to server which is usually big and slow in a
-        -- non blocking way by creating a coroutine just for it.
-        if #server.raw_list > 0 then
-          local raw_send = coroutine.create(function()
-            server:process_raw()
-          end)
-          coroutine.resume(raw_send)
-          while coroutine.status(raw_send) ~= "dead" do
-            -- while sending raw request we only read from lsp to not
-            -- conflict with the written raw data so remember no calls
-            -- here to: server:process_client_responses()
-            -- or server:process_notifications()
-            server:process_errors(config.plugins.lsp.log_server_stderr)
-            server:process_responses()
-            coroutine.yield(0.001)
-            coroutine.resume(raw_send)
-          end
-        end
-
-        if not config.plugins.lsp.more_yielding then
-          server:process_notifications()
-          server:process_requests()
-          server:process_responses()
-          server:process_client_responses()
-        else
-          server:process_notifications()
-          coroutine.yield()
-          server:process_requests()
-          coroutine.yield()
-          server:process_responses()
-          server:process_client_responses()
-          coroutine.yield()
-        end
-
-        server:process_errors(config.plugins.lsp.log_server_stderr)
-
-        servers_running = true
+    local write_pending = coroutine.wrap(function()
+      while true do
+        if #server.raw_list > 0 then server:process_raw() end
+        if #server.notification_list > 0 then server:process_notifications() end
+        if config.plugins.lsp.more_yielding then coroutine.yield(0) end
+        if #server.request_list > 0 then server:process_requests() end
+        if config.plugins.lsp.more_yielding then coroutine.yield(0) end
+        if #server.response_list > 0 then server:process_client_responses() end
+        coroutine.yield() -- normal polling interval after a complete pass
       end
+    end)
 
-      if servers_running then
-        local wait = 1 / config.plugins.lsp.checks_per_second
+    while lsp.servers_running[server.name] == server and not server.stopped do
+      local wait = write_pending()
+      server:process_responses()
+      server:process_errors(config.plugins.lsp.log_server_stderr)
+      if not wait then
         if not system.window_has_focus(core.window) then
           wait = 1
         elseif config.plugins.lsp.more_yielding then
           wait = 0
+        else
+          wait = 1 / config.plugins.lsp.checks_per_second
         end
-        coroutine.yield(wait)
-      else
-        coroutine.yield(2)
       end
+      coroutine.yield(wait)
     end
-  end, lsp)
+  end, server)
 end
 
 --
@@ -2843,73 +2784,92 @@ function Doc:on_close()
   end
 end
 
-local function add_change(self, text, line1, col1, line2, col2, active_servers)
-  if not self.lsp_changes then
-    self.lsp_changes = {}
-    self.lsp_version = 0
-  end
+local max_incremental_changes = 1024
 
-  ---@type lsp.plugin.contentchange
-  local change = { range = {}, text = text}
-  change.range["start"] = {line = line1-1, character = col1-1}
-  change.range["end"] = {line = line2-1, character = col2-1}
+---@param doc core.doc
+---@param text string
+---@return lsp.plugin.contentchange
+local function incremental_change(doc, text, line1, col1, line2, col2)
+  local start = util.doc_utf8_to_utf16(doc, line1, col1) - 1
+  local stop = line1 == line2 and col1 == col2 and start
+    or util.doc_utf8_to_utf16(doc, line2, col2) - 1
+  return {
+    range = {
+      start = { line = line1 - 1, character = start },
+      ["end"] = { line = line2 - 1, character = stop }
+    },
+    text = text
+  }
+end
 
-  for _, name in ipairs(active_servers) do
+---Record ranges before the raw edit changes UTF-16 columns or line counts.
+---@param doc core.doc
+---@param text string
+---@param line1 integer
+---@param col1 integer
+---@param line2 integer
+---@param col2 integer
+local function add_change(doc, text, line1, col1, line2, col2)
+  if not doc.filename then return end
+  local edit = doc.multicursor_edit
+  local servers = edit and edit.lsp_servers or lsp.get_active_servers(doc.filename, true)
+  if edit then edit.lsp_servers = servers end
+  if #servers == 0 then return end
+
+  -- Even servers without synchronization use this to reject stale results.
+  doc.lsp_version = (doc.lsp_version or 0) + 1
+  if doc.lsp_open and not lsp.symbols_tree:is_visible() then doc.lsp_symbols = nil end
+  local change
+  for _, name in ipairs(servers) do
     local server = lsp.servers_running[name]
-    if not self.lsp_changes[server] then
-      self.lsp_changes[server] = {}
+    local sync = server.capabilities.textDocumentSync
+    if not sync or not sync.change or sync.change == protocol.TextDocumentSyncKind.None then
+      goto continue
     end
-    table.insert(self.lsp_changes[server], change)
-  end
 
-  -- TODO: this should not be needed but changing documents rapidly causes this
-  if type(self.lsp_version) ~= 'nil' then
-    self.lsp_version = self.lsp_version + 1
-  else
-    self.lsp_version = 1
+    doc.lsp_changes = doc.lsp_changes or setmetatable({}, { __mode = "k" })
+    local changes = doc.lsp_changes[server]
+    if not changes then
+      changes = { batch = {
+        original_lines = #doc.lines, first = line1, tail = #doc.lines - line2,
+        full = sync.change == protocol.TextDocumentSyncKind.Full
+          and not server.incremental_changes
+      } }
+      doc.lsp_changes[server] = changes
+    end
+
+    local batch = changes.batch
+    batch.completion = false
+    if not batch.full then
+      -- Unchanged prefix and suffix lengths remain valid across line
+      -- insertions and deletions, regardless of the order of the edits.
+      batch.first = math.min(batch.first, line1)
+      batch.tail = math.min(batch.tail, #doc.lines - line2)
+      if #changes + 1 >= max_incremental_changes then
+        batch.combined = true
+        doc.lsp_changes[server] = { batch = batch }
+      elseif not batch.combined then
+        change = change or incremental_change(doc, text, line1, col1, line2, col2)
+        changes[#changes + 1] = change
+      end
+    end
+    if doc.lsp_open and not batch.queued then queue_changes(doc, server, batch) end
+    ::continue::
   end
 end
 
 function Doc:raw_insert(line, col, text, undo_stack, time)
   local old_text, old_count = self.lines[line], #self.lines
-  local active_servers = self.filename and lsp.get_active_servers(self.filename, true)
-  local lcol
-  if active_servers and #active_servers > 0 then
-    lcol = util.doc_utf8_to_utf16(self, line, col)
-  end
+  add_change(self, text, line, col, line, col)
   doc_raw_insert(self, line, col, text, undo_stack, time)
   util.invalidate_position_cache(self, line, col, old_text, #self.lines - old_count)
-  if not lcol then return end
-
-  if self.lsp_open then
-    if not lsp.symbols_tree:is_visible() then self.lsp_symbols = nil end
-    add_change(self, text, line, lcol, line, lcol, active_servers)
-    lsp.update_document(self)
-  else
-    add_change(self, text, line, lcol, line, lcol, active_servers)
-  end
 end
 
 function Doc:raw_remove(line1, col1, line2, col2, undo_stack, time)
   local old_text, old_count = self.lines[line1], #self.lines
-  local active_servers = self.filename and lsp.get_active_servers(self.filename, true)
-  local lcol1, lcol2
-  if active_servers and #active_servers > 0 then
-    lcol1 = util.doc_utf8_to_utf16(self, line1, col1)
-    lcol2 = util.doc_utf8_to_utf16(self, line2, col2)
-  end
-
+  add_change(self, "", line1, col1, line2, col2)
   doc_raw_remove(self, line1, col1, line2, col2, undo_stack, time)
   util.invalidate_position_cache(self, line1, col1, old_text, #self.lines - old_count)
-  if not lcol1 then return end
-
-  if self.lsp_open then
-    if not lsp.symbols_tree:is_visible() then self.lsp_symbols = nil end
-    add_change(self, "", line1, lcol1, line2, lcol2, active_servers)
-    lsp.update_document(self)
-  else
-    add_change(self, "", line1, lcol1, line2, lcol2, active_servers)
-  end
 end
 
 function RootView:on_text_input(text)

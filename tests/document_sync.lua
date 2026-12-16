@@ -126,6 +126,7 @@ test.describe("LSP document synchronization", function()
       running = lsp.servers_running,
       signature = lsp.request_signature,
       to_utf16 = util.doc_utf8_to_utf16,
+      get_time = system.get_time,
       merge_timeout = config.undo_merge_timeout
     }
     lsp.servers, lsp.servers_running = {}, {}
@@ -136,6 +137,7 @@ test.describe("LSP document synchronization", function()
     lsp.servers_running = saved.running
     lsp.request_signature = saved.signature
     util.doc_utf8_to_utf16 = saved.to_utf16
+    system.get_time = saved.get_time
     config.undo_merge_timeout = saved.merge_timeout
   end)
 
@@ -352,6 +354,54 @@ test.describe("LSP document synchronization", function()
     end)
   end
 
+  test.test("disabled sync invalidates stale results without keeping edits", function()
+    local server = make_server(protocol.TextDocumentSyncKind.None, true)
+    local doc = make_doc("disabled")
+    edit(doc, "A")
+    edit(doc, "B")
+    test.equal(doc.lsp_version, 2)
+    test.is_nil(doc.lsp_changes)
+    test.equal(#server.notification_list + #server.raw_list, 0)
+  end)
+
+  test.test("bulk multiline changes replace only affected lines across undo and redo", function()
+    local server, writes = make_server(protocol.TextDocumentSyncKind.Incremental)
+    local doc = make_doc("bulk", "prefix\n" .. ("\195\169 \240\159\152\128 core core\n"):rep(260) .. "suffix")
+    local shadow = shadow_doc(doc)
+    select_words(doc)
+    for _, action in ipairs({
+      function() doc:text_input("x\ny") end,
+      function() doc:undo() end,
+      function() doc:redo() end
+    }) do
+      action()
+      test.equal(#server.notification_list, 1)
+      send_notification(server)
+      local sent = messages(writes)
+      local message = sent[#sent]
+      local changes = message.params.contentChanges
+      test.equal(#changes, 1)
+      test.equal(changes[1].range.start.line, 1)
+      test.equal(changes[1].range["end"].line, #shadow.lines - 1)
+      test.equal(message.params.textDocument.version, doc.lsp_version)
+      replay(shadow, message)
+      test.equal(table.concat(shadow.lines), table.concat(doc.lines))
+    end
+  end)
+
+  test.test("forced incremental sync handles a bulk edit through the final newline", function()
+    local server, writes = make_server(protocol.TextDocumentSyncKind.Full, true)
+    local doc = make_doc("last", "keep\nlast")
+    for i = 1, 1024 do doc:insert(2, 1, "X") end
+    send_notification(server)
+    local changes = messages(writes)[1].params.contentChanges
+    test.equal(#changes, 1)
+    test.equal(changes[1].range.start.line, 1)
+    test.equal(changes[1].range["end"].line, 2)
+    test.equal(changes[1].range["end"].character, 0)
+    test.equal(changes[1].text, doc.lines[2])
+  end)
+
   test.test("undo during a partial incremental write preserves separate batches", function()
     local server, writes = make_server(protocol.TextDocumentSyncKind.Incremental)
     local doc = make_doc("partial", "core core\ncore\n")
@@ -378,6 +428,9 @@ test.describe("LSP document synchronization", function()
     test.equal(#first_changes, 6)
     test.equal(#undo_changes, 6)
     test.equal(#server.notification_list, 2)
+    for i = 1, 30 do resume(co) end
+    test.equal(#writes, 1)
+    test.equal(coroutine.status(co), "suspended")
     blocked = false
     finish(co)
     test.equal(doc.lsp_changes[server], undo_changes)
@@ -393,6 +446,79 @@ test.describe("LSP document synchronization", function()
     test.equal(table.concat(shadow.lines), original)
     test.equal(table.concat(doc.lines), original)
     test.is_nil(doc.lsp_changes[server])
+  end)
+
+  for _, kind in ipairs({ "stdio", "tcp" }) do
+    test.test(kind .. " resumes a blocked full snapshot without interleaving frames", function()
+      local server, writes = make_server(protocol.TextDocumentSyncKind.Full)
+      local blocked, completed = true, 0
+      local endpoint = {
+        running = function() return true end,
+        get_status = function() return "success" end,
+        write = function(_, data)
+          if blocked and #writes > 0 then return 0 end
+          local bytes = blocked and 17 or #data
+          writes[#writes + 1] = data:sub(1, bytes)
+          return bytes
+        end
+      }
+      server.transport = setmetatable({
+        startup_ok = true, [kind == "tcp" and "socket" or "proc"] = endpoint
+      }, require("plugins.lsp.transport." .. kind))
+      lsp.request_signature = function() completed = completed + 1 end
+      local doc = make_doc("stream", ("a"):rep(131070) .. "\240\159\152\128\n\t\\\"\1")
+      edit(doc, "A", true)
+      local snapshot = table.concat(doc.lines)
+      local co = coroutine.create(function() server:process_raw() end)
+      resume(co)
+      test.equal(#writes, 0)
+      edit(doc, "B", true)
+      for i = 1, 32 do resume(co) end
+      test.equal(#writes, 1)
+      test.equal(completed, 0)
+      server:push_notification("other", { params = {} })
+      send_notification(server)
+      test.equal(#writes, 1)
+      blocked = false
+      finish(co)
+      test.equal(completed, 0)
+      send_notification(server)
+      send(server)
+      local sent = messages(writes)
+      test.equal(#sent, 3)
+      test.equal(sent[1].params.contentChanges[1].text, snapshot)
+      test.equal(sent[2].method, "other")
+      test.equal(sent[3].params.contentChanges[1].text, table.concat(doc.lines))
+      test.equal(completed, 1)
+    end)
+  end
+
+  test.test("a stalled writer shuts down once without replaying or completing", function()
+    local server = make_server(protocol.TextDocumentSyncKind.Incremental)
+    local now, writes, shutdowns = 0, 0, 0
+    server.work_progress = {}
+    server.transport.stop = function() end
+    server.transport.write = function()
+      writes = writes + 1
+      return writes == 1 and 7 or 0
+    end
+    function server:on_shutdown() shutdowns = shutdowns + 1 end
+    server:push_notification("test", {
+      params = {}, callback = function() error("incomplete notification") end
+    })
+    system.get_time = function() return now end
+    local co = coroutine.create(function() server:process_notifications() end)
+    resume(co)
+    test.ok(server.writing)
+    now = 61
+    resume(co)
+    test.equal(coroutine.status(co), "dead")
+    test.not_ok(server.writing)
+    test.equal(#server.notification_list, 0)
+    test.equal(server.shutdown_reason, "transport write timed out")
+    server:process_notifications()
+    test.equal(shutdowns, 1)
+    test.equal(writes, 3)
   end)
 
   test.test("incremental completion ignores stale in-flight versions", function()

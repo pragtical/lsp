@@ -80,10 +80,7 @@ local function encode_nil(val)
 end
 
 
-local function encode_table(val, stack)
-  local res = {}
-  stack = stack or {}
-
+local function encode_table(val, stack, out)
   -- Circular reference?
   if stack[val] then error("circular reference") end
 
@@ -102,27 +99,38 @@ local function encode_table(val, stack)
       error("invalid table: sparse array")
     end
     -- Encode
+    out[#out + 1] = "["
     for i, v in ipairs(val) do
-      table.insert(res, encode(v, stack))
+      if i > 1 then out[#out + 1] = "," end
+      encode(v, stack, out)
     end
-    stack[val] = nil
-    return "[" .. table.concat(res, ",") .. "]"
-
+    out[#out + 1] = "]"
   else
     -- Treat as an object
+    out[#out + 1] = "{"
+    local first = true
     for k, v in pairs(val) do
       if type(k) ~= "string" then
         error("invalid table: mixed or invalid key types")
       end
-      table.insert(res, encode(k, stack) .. ":" .. encode(v, stack))
+      if not first then out[#out + 1] = "," end
+      first = false
+      encode(k, stack, out)
+      out[#out + 1] = ":"
+      encode(v, stack, out)
     end
-    stack[val] = nil
-    return "{" .. table.concat(res, ",") .. "}"
+    out[#out + 1] = "}"
   end
+  stack[val] = nil
 end
 
 
-local function encode_string(val)
+local function escape_string(val)
+  return (val:gsub('[%z\1-\31\\"]', escape_char))
+end
+
+
+local function encode_string(val, stack, out)
   if val == json.null then
     return "null"
   elseif
@@ -133,7 +141,18 @@ local function encode_string(val)
     local num = string.sub(val, number_flag_len+1)
     return num
   end
-  return '"' .. val:gsub('[%z\1-\31\\"]', escape_char) .. '"'
+  -- Escaping is byte-based. A UTF-8 character split across chunks is
+  -- reassembled unchanged when we join them.
+  local size = 128 * 1024
+  if stack.yielding and #val > size then
+    out[#out + 1] = '"'
+    for offset = 1, #val, size do
+      out[#out + 1] = escape_string(val:sub(offset, offset + size - 1))
+      coroutine.yield(0.001)
+    end
+    return '"'
+  end
+  return '"' .. escape_string(val) .. '"'
 end
 
 
@@ -155,18 +174,24 @@ local type_func_map = {
 }
 
 
-encode = function(val, stack)
+encode = function(val, stack, out)
   local t = type(val)
   local f = type_func_map[t]
-  if f then
-    return f(val, stack)
-  end
-  error("unexpected type '" .. t .. "'")
+  if not f then error("unexpected type '" .. t .. "'") end
+  local part = f(val, stack, out)
+  if part then out[#out + 1] = part end
 end
 
 
-function json.encode(val, prettify)
-  local out = ( encode(val) )
+---@param val any
+---@param prettify? boolean
+---@param yielding? boolean Allow the transport worker to pause on large strings.
+function json.encode(val, prettify, yielding)
+  -- Share one output buffer so nested objects don't copy the entire
+  -- document at every level of a JSON-RPC message.
+  local parts = {}
+  encode(val, { yielding = yielding and coroutine.isyieldable() }, parts)
+  local out = table.concat(parts)
   if prettify then
     return json.prettify(out)
   end
@@ -323,7 +348,7 @@ local function parse_literal(str, i)
 end
 
 
-local function parse_array(str, i)
+local function parse_array(str, i, progress)
   local res = {}
   local n = 1
   i = i + 1
@@ -336,7 +361,7 @@ local function parse_array(str, i)
       break
     end
     -- Read token
-    x, i = parse(str, i)
+    x, i = parse(str, i, progress)
     res[n] = x
     n = n + 1
     -- Next token
@@ -350,7 +375,7 @@ local function parse_array(str, i)
 end
 
 
-local function parse_object(str, i)
+local function parse_object(str, i, progress)
   local res = {}
   i = i + 1
   while 1 do
@@ -365,7 +390,7 @@ local function parse_object(str, i)
     if str:sub(i, i) ~= '"' then
       decode_error(str, i, "expected string for key")
     end
-    key, i = parse(str, i)
+    key, i = parse(str, i, progress)
     -- Read ':' delimiter
     i = next_char(str, i, space_chars, true)
     if str:sub(i, i) ~= ":" then
@@ -373,7 +398,7 @@ local function parse_object(str, i)
     end
     i = next_char(str, i + 1, space_chars, true)
     -- Read value
-    val, i = parse(str, i)
+    val, i = parse(str, i, progress)
     -- Set
     res[key] = val
     -- Next token
@@ -408,11 +433,17 @@ local char_func_map = {
 }
 
 
-parse = function(str, idx)
+local decode_chunk_size = 64 * 1024
+
+parse = function(str, idx, progress)
+  if progress and idx >= progress.next_byte then
+    progress.next_byte = idx + decode_chunk_size
+    coroutine.yield(0.001)
+  end
   local chr = str:sub(idx, idx)
   local f = char_func_map[chr]
   if f then
-    return f(str, idx)
+    return f(str, idx, progress)
   end
   decode_error(str, idx, "unexpected character '" .. chr .. "'")
 end
@@ -425,14 +456,18 @@ end
 
 ---Returns false on syntax errors; inspect last_error() to distinguish JSON false.
 ---@param str string
+---@param yielding? boolean Allow the transport worker to pause between tokens.
 ---@return any value
-function json.decode(str)
+function json.decode(str, yielding)
   if type(str) ~= "string" then
     error("expected argument of type string, got " .. type(str))
   end
-  error_message = ""
+  local progress
+  if yielding and #str > decode_chunk_size and coroutine.isyieldable() then
+    progress = { next_byte = decode_chunk_size }
+  end
   local parsed, outcome = pcall(function()
-    local res, idx = parse(str, next_char(str, 1, space_chars, true))
+    local res, idx = parse(str, next_char(str, 1, space_chars, true), progress)
     idx = next_char(str, idx, space_chars, true)
     if idx <= #str then
       decode_error(str, idx, "trailing garbage")
@@ -440,6 +475,7 @@ function json.decode(str)
     return res
   end)
   if parsed then
+    error_message = ""
     return outcome
   end
   if type(outcome) == "table" and outcome.decode_fault then

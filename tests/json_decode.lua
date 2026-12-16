@@ -58,6 +58,19 @@ test.describe("LSP JSON decode errors", function()
     test.error(function() json.decode({}) end, "expected argument of type string, got table")
   end)
 
+  test.test("large responses resume parsing after another decoder reports an error", function()
+    local data = '{"result":[' .. ('{"name":"symbol"},'):rep(5000) .. '{"name":"end"}]}'
+    local result
+    local reader = coroutine.create(function() result = json.decode(data, true) end)
+    assert(coroutine.resume(reader))
+    test.equal(coroutine.status(reader), "suspended")
+    test.equal(json.decode("["), false)
+    while coroutine.status(reader) ~= "dead" do assert(coroutine.resume(reader)) end
+    test.equal(#result.result, 5001)
+    test.equal(result.result[5001].name, "end")
+    test.equal(json.last_error(), "")
+  end)
+
   test.test("unrelated implementation errors are not swallowed", function()
     local original = tonumber
     _G.tonumber = function() error("implementation fault", 0) end
