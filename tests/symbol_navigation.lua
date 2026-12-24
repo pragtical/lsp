@@ -306,8 +306,12 @@ test.describe("Document symbol tree integration", function()
     context.tree:focus()
     press("down")
     test.equal(context.tree.tree.selected_item.name, "middle")
+    test.equal(context.doc:get_selection(), 11)
+    test.ok(context.doc:has_selection())
+    test.equal(core.active_view, context.tree)
     press("return")
     test.equal(core.active_view, context.view)
+    test.not_ok(context.doc:has_selection())
     local line, col = context.doc:get_selection()
     test.equal(line, 11)
     test.equal(col, 1)
@@ -740,24 +744,64 @@ test.describe("Document symbol tree integration", function()
     local panel = show_floating(context)
     local tree = panel.tree
     test.equal(tree.selected_item.name, "symbol_1")
+    test.equal(context.doc:get_selection(), 80)
     test.equal(tree.scroll.y, 0)
     test.equal(tree.scroll.to.y, 0)
     test.ok(press("up"))
     test.equal(tree.selected_item.name, "symbol_60")
+    test.equal(context.doc:get_selection(), 61)
+    local _, y = context.view:get_line_screen_position(61, 1)
+    local height = context.view:get_line_height()
+    if panel.position.y - context.view.position.y >= height then
+      test.ok(y >= context.view.position.y and y + height <= panel.position.y)
+    end
     test.ok(tree.scroll.y > 0)
     test.ok(press("down"))
     test.equal(tree.selected_item.name, "symbol_1")
+    test.equal(context.doc:get_selection(), 2)
     context.root:on_text_input("symbol_5")
+    test.equal(context.doc:get_selection(), 80)
     test.equal(tree.scroll.y, 0)
     test.equal(tree.selected_item.name, "symbol_5")
     test.ok(press("down"))
     test.equal(tree.selected_item.name, "symbol_15")
+    test.equal(context.doc:get_selection(), 16)
     test.ok(core.active_view == panel.textbox.textview)
     test.ok(press("escape"))
     test.equal(context.doc:get_selection(), 80)
     show_floating(context)
     test.equal(tree.selected_item.name, "symbol_5")
     test.equal(tree.scroll.to.y, 0)
+  end)
+
+  test.test("arrow previews use UTF-16 ranges and Escape restores all carets", function(context)
+    local doc, view = context.doc, context.view
+    local prefix = "\240\159\152\128 "
+    doc:insert(2, 1, prefix)
+    local entry = symbol("symbol", 1)
+    entry.selectionRange = {
+      start = { line = 1, character = 3 }, ["end"] = { line = 1, character = 9 }
+    }
+    doc.lsp_symbols = { symbol("first", 0), entry }
+    doc:set_selection(12, 3, 12, 6)
+    doc:add_selection(70, 4)
+    local selections = doc.selections
+    view:scroll_to_line(70, false, true)
+    local panel = show_floating(context)
+    local y = view.scroll.y
+    test.ok(press("down"))
+    local line, col = doc:get_selection()
+    test.equal(line, 2)
+    test.equal(col, #prefix + 1)
+    test.equal(doc:get_selection_text(), "symbol")
+    test.ok(view.scroll.y < y)
+    local _, row_y = view:get_line_screen_position(line, col)
+    test.ok(row_y >= view.position.y and row_y + view:get_line_height() <= panel.position.y)
+    test.ok(core.active_view == panel.textbox.textview)
+    test.ok(press("escape"))
+    test.same(doc.selections, selections)
+    test.equal(doc.last_selection, 2)
+    test.equal(view.scroll.y, y)
   end)
 
   test.test("search skips context rows and waits for one in-flight request", function(context)
@@ -905,9 +949,19 @@ test.describe("Document symbol tree integration", function()
     context.doc.lsp_symbols = {
       { name = "flat", kind = 12, location = {
         uri = "file://" .. context.doc.abs_filename, range = symbol("flat", 5).range
+      } },
+      { name = "other", kind = 12, location = {
+        uri = "file:///tmp/other.lua", range = symbol("other", 9).range
       } }
     }
+    context.doc:set_selection(3, 4)
     local panel = show_floating(context)
+    test.ok(press("down"))
+    test.equal(panel.tree.selected_item.name, "other")
+    test.equal(context.doc:get_selection(), 3)
+    test.ok(core.active_view == panel.textbox.textview)
+    test.ok(press("up"))
+    test.equal(context.doc:get_selection(), 6)
     test.ok(press("return"))
     test.not_ok(panel.floating_visible)
     test.ok(core.active_view == context.view)

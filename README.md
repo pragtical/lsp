@@ -74,10 +74,12 @@ its tooltip shows the current binding for `lsp:view-document-symbols`.
 
 The filter at the bottom has focus. Type a name, a path such as
 `MyClass/myMethod`, or a symbol kind. **Up/Down** cycles through matches
-while you type, skipping parents shown only for context. **Enter** or a
-click jumps to the symbol. **Escape** closes the popup without moving the
-caret. The tree remembers each document's filters and starts at the first
-match when reopened.
+while you type, skipping parents shown only for context. From the filter
+or the rows, each step scrolls the editor to the symbol and highlights it.
+Press **Enter** or click a symbol to keep the jump. Targets in other files
+open only on confirmation. **Escape** restores the original selections and
+scroll position. The tree remembers each document's filters and starts at
+the first match when reopened.
 
 Use **Tab** and **Shift+Tab** to move between the rows, text filter, and
 kind dropdown. In the dropdown, **Enter** or **Space** opens the options,

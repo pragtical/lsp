@@ -28,9 +28,22 @@ local Lsp = nil
 ---@field filter_kind integer
 ---@field selected? lsp.protocol.DocumentSymbol | lsp.protocol.SymbolInformation
 
+---Source editor state held only while browsing with the arrow keys.
+---@class lsp.ui.symbolstree.preview
+---@field view core.docview
+---@field change integer
+---@field selections integer[]
+---@field last integer
+---@field highlight integer[]
+---@field x number
+---@field y number
+---@field to_x number
+---@field to_y number
+
 ---@class lsp.ui.symbolstree : widget
 ---@field current_doc? core.doc
 ---@field current_docview? core.docview
+---@field preview? lsp.ui.symbolstree.preview
 ---@field source_results? lsp.protocol.DocumentSymbol[] | lsp.protocol.SymbolInformation[]
 ---@field last_change_id? integer
 ---@field fetching_docs table<core.doc, lsp.server>
@@ -293,6 +306,7 @@ end
 
 ---@param results? lsp.protocol.DocumentSymbol[] | lsp.protocol.SymbolInformation[]
 function SymbolsTree:set_results(results)
+  self:cancel_preview()
   local selected = self.tree.selected_item and self.tree.selected_item.source
   local state = self.current_doc and self.current_doc.lsp_symbols_state
   if not self.floating and not selected and state then selected = state.selected end
@@ -333,6 +347,7 @@ end
 
 ---@param kind integer?
 function SymbolsTree:set_filter(kind)
+  self:cancel_preview()
   self.filter_kind = kind or 0
   apply_filter(self)
   sync_selectbox_selection(self)
@@ -341,6 +356,7 @@ end
 
 ---@param text string?
 function SymbolsTree:set_name_filter(text)
+  self:cancel_preview()
   self.filter_text = text or ""
   apply_filter(self)
   if self.floating or self:focused_control() == 2 then self:select_match(0) end
@@ -361,6 +377,7 @@ end
 
 ---Release the current document and its rows without discarding its cache.
 function SymbolsTree:clear_current_doc()
+  self:cancel_preview()
   self:save_state()
   self.tree:clear()
   self.symbols_loaded = false
@@ -527,6 +544,7 @@ end
 
 ---Return to the source document without navigating or changing panel contents.
 function SymbolsTree:unfocus()
+  self:cancel_preview()
   self:close_kinds()
   if self.floating then return self:hide() end
   self:swap_active_child()
@@ -566,6 +584,64 @@ function SymbolsTree:move_kind(direction)
   list.scroll.to.y = common.clamp(top, 0, math.max(0, list:get_scrollable_size() - list.size.y))
   list.scroll.y = list.scroll.to.y
   list:set_visible_rows()
+  core.redraw = true
+end
+
+---Doc:set_selection replaces the selection array. Restore every original
+---caret unless an edit or a new selection has superseded the preview.
+function SymbolsTree:cancel_preview()
+  local saved = self.preview
+  if not saved then return end
+  self.preview = nil
+  local doc, scroll = saved.view.doc, saved.view.scroll
+  if doc.selections ~= saved.highlight or doc:get_change_id() ~= saved.change then
+    return
+  end
+  doc.selections, doc.last_selection = saved.selections, saved.last
+  scroll.x, scroll.y = saved.x, saved.y
+  scroll.to.x, scroll.to.y = saved.to_x, saved.to_y
+  core.redraw = true
+end
+
+---Reveal a symbol in the source editor without leaving the tree. Locations
+---in other files still require an explicit jump.
+function SymbolsTree:preview_selected()
+  self:cancel_preview()
+  local item = self.tree.selected_item
+  local doc, view = self.current_doc, self.current_docview
+  if not item or not item.data or not doc or not view or view.doc ~= doc then return end
+  if item.data.uri and util.tofilename(item.data.uri) ~= doc.abs_filename then return end
+  local line, col, end_line, stop = util.toselection(item.data.range, doc)
+  local text = doc.lines[line]
+  if not text or col > #text then return end
+  -- Some servers give a range spanning the entire declaration.
+  if text:sub(col, col + #item.name - 1) == item.name then
+    stop = col + #item.name
+  elseif end_line ~= line or stop <= col then
+    stop = text:match("^[%w_\128-\255]+()", col) or col
+  end
+  local scroll = view.scroll
+  local selections, last = doc.selections, doc.last_selection
+  doc:set_selection(line, col, line, stop)
+  self.preview = {
+    view = view, change = doc:get_change_id(),
+    selections = selections, last = last, highlight = doc.selections,
+    x = scroll.x, y = scroll.y, to_x = scroll.to.x, to_y = scroll.to.y
+  }
+  view:ensure_line_visible(line)
+  view:scroll_to_make_visible(line, col, true)
+  if self.floating then
+    -- Leave a little context above the symbol and keep it clear of the popup.
+    local _, y = view:get_line_screen_position(line, col)
+    local height = view:get_line_height()
+    local room = self.position.y - self.border.width - view.position.y
+    if y + height > view.position.y + room then
+      local top = math.max(0, math.min(2 * height, (room - height) / 2))
+      scroll.to.y = scroll.y + y - view.position.y - top
+      view:clamp_scroll_position()
+      scroll.y = scroll.to.y
+    end
+  end
   core.redraw = true
 end
 
@@ -623,6 +699,7 @@ function SymbolsTree:update_symbols(immediate)
 
   self.current_docview = view
   if doc ~= self.current_doc then
+    self:cancel_preview()
     self:save_state()
     self.current_doc = doc
     self.scheduled_request = nil
@@ -712,6 +789,7 @@ end
 
 ---@param immediate? boolean
 function SymbolsTree:update(immediate)
+  if self.preview and not self:focused_control() then self:cancel_preview() end
   if self.order ~= (config.plugins.lsp.symbols_order or "document")
     or self.expand_all ~= (config.plugins.lsp.symbolstree_expand_all == true)
   then self:refresh_settings() end
@@ -779,6 +857,7 @@ local function move_selection(view, step)
   else
     view:select_symbol(step)
   end
+  view:preview_selected()
 end
 
 command.add(focused_search, {
