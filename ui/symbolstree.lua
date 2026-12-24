@@ -20,6 +20,8 @@ local SelectBox = require "widget.selectbox"
 
 local Lsp = nil
 
+---@alias lsp.ui.symbolstree.visibility "floating" | "show" | "hide" | "auto"
+
 ---Panel state stored on its document alongside the protocol symbol cache.
 ---@class lsp.ui.symbolstree.state
 ---@field filter_text string
@@ -31,6 +33,10 @@ local Lsp = nil
 ---@field current_docview? core.docview
 ---@field source_results? lsp.protocol.DocumentSymbol[] | lsp.protocol.SymbolInformation[]
 ---@field last_change_id? integer
+---@field fetching_docs table<core.doc, lsp.server>
+---@field scheduled_request? fun()
+---@field auto_hide boolean
+---@field symbols_loaded boolean
 ---@field kinds table<string, integer>
 ---@field filter_kind integer
 ---@field filter_text string
@@ -48,7 +54,7 @@ function SymbolsTree:new()
 
   self.current_docview = nil
   self.current_doc = nil
-  self.fetching_docs = {}
+  self.fetching_docs = setmetatable({}, { __mode = "k" })
   self.last_change_id = nil
   self.auto_hide = false
   self.symbols_loaded = false
@@ -90,12 +96,12 @@ function SymbolsTree:new()
   end
 
   function self.tree:on_item_click(item, button, x, y, clicks)
-    if clicks == 1 then
+    if button == "left" and clicks == 1 then
       that:goto_symbol(item)
     end
   end
 
-  self.textbox = TextBox(self, "", "filter")
+  self.textbox = TextBox(self, "", "Filter symbols or kinds", { clearable = true })
   function self.textbox:on_change(value)
     that:set_name_filter(value)
   end
@@ -104,6 +110,83 @@ function SymbolsTree:new()
   function self.selectbox:on_selected(item_idx, item_data)
     that:set_filter(item_data or 0)
   end
+end
+
+---A floating tree belongs to the editor that opened it. Core can dismiss
+---it directly when that editor closes or another tab becomes active.
+---@param visible boolean
+function SymbolsTree:on_floating_visibility_changed(visible)
+  SymbolsTree.super.on_floating_visibility_changed(self, visible)
+  if not visible then
+    self.floating_options.owner = nil
+    self.floating_previous_focus, self.prev_view = nil, nil
+    self:swap_active_child()
+    self:clear_current_doc()
+  end
+end
+
+---Use one widget in either the floating layer or a locked right split.
+---@param mode lsp.ui.symbolstree.visibility
+function SymbolsTree:set_visibility(mode)
+  local root = core.root_view
+  local node = root.root_node:get_node_for_view(self)
+  self:set_auto_hide(false)
+  if mode == "floating" then
+    if self.floating then return end
+    if self:focused_control() then self:unfocus() end
+    self:hide()
+    self:clear_current_doc()
+    if node then
+      local active = core.active_view
+      node:remove_view(root.root_node, self)
+      core.set_active_view(active)
+    end
+    self.defer_draw = true
+    self.border.width = style.divider_size
+    self:set_floating(true, {
+      dismiss_on_escape = true,
+      dismiss_on_outside_click = true,
+      dismiss_on_owner_click = true,
+      consume_outside_click = false
+    })
+  else
+    if self.floating then self:hide() end
+    self.defer_draw = false
+    self:set_floating(false)
+    self.border.width = 0
+    if not node then
+      self:hide()
+      self:set_size(config.plugins.lsp.symbolstree_width, 100)
+      root:get_active_node_default():split("right", self, { x = true }, true)
+    end
+    if mode == "show" then
+      self:show()
+    else
+      if self:focused_control() then self:unfocus() end
+      self:hide()
+      self:clear_current_doc()
+      self:set_auto_hide(mode == "auto")
+    end
+  end
+  core.redraw = true
+end
+
+---Size the popup like CommandView and keep its controls fixed while filtering.
+function SymbolsTree:update_floating()
+  local root = core.root_view
+  local rows = config.max_visible_commands * self.tree:get_item_height()
+  local controls = self.textbox:get_height() + self.selectbox:get_height()
+  local width = math.min(800 * SCALE, root.size.x - 2 * style.padding.x)
+  local height = math.min(
+    rows + controls + 2 * (style.padding.y + self.border.width),
+    root.size.y - 2 * style.padding.y
+  )
+  self:set_floating_bounds(
+    root.position.x + (root.size.x - width) / 2,
+    root.position.y + (root.size.y - height) / 2,
+    math.max(1, width), math.max(1, height)
+  )
+  SymbolsTree.super.update_floating(self)
 end
 
 ---@param self lsp.ui.symbolstree
@@ -156,6 +239,8 @@ local function sync_selectbox_selection(self)
   end
   if self.filter_kind ~= 0 and selected == 0 then
     self.filter_kind = 0
+    -- The first option after the heading is "All".
+    if #self.selectbox.list.rows > 1 then selected = 1 end
   end
   self.selectbox:set_selected(selected)
 end
@@ -209,9 +294,8 @@ end
 ---@param results? lsp.protocol.DocumentSymbol[] | lsp.protocol.SymbolInformation[]
 function SymbolsTree:set_results(results)
   local selected = self.tree.selected_item and self.tree.selected_item.source
-  if not selected and self.current_doc and self.current_doc.lsp_symbols_state then
-    selected = self.current_doc.lsp_symbols_state.selected
-  end
+  local state = self.current_doc and self.current_doc.lsp_symbols_state
+  if not self.floating and not selected and state then selected = state.selected end
   self.source_results = results
   self.order = config.plugins.lsp.symbols_order or "document"
   self.expand_all = config.plugins.lsp.symbolstree_expand_all == true
@@ -220,6 +304,9 @@ function SymbolsTree:set_results(results)
   if not results or #results == 0 then
     self.tree:clear()
     add_select_kinds(self)
+    if results then
+      self.tree.items = { { name = "no-symbols", label = "No Symbols Found" } }
+    end
     self.symbols_loaded = false
     return
   end
@@ -227,9 +314,13 @@ function SymbolsTree:set_results(results)
   self.tree.items = self:add_results(results, true)
   self.tree.selected_item = selected and restore_selection(self.tree.items, selected) or nil
   add_select_kinds(self)
-  self:set_filter(self.filter_kind)
+  apply_filter(self)
   self.symbols_loaded = #self.tree.items > 0
-  if self.tree.selected_item or self:focused_control() == 1 then
+  if (self.floating or self:focused_control() == 2)
+    and (not self.tree.selected_item or not self.tree.selected_item.matched)
+  then
+    self:select_match(0)
+  elseif self.tree.selected_item or self:focused_control() == 1 then
     self:select_symbol(0, true)
   end
 end
@@ -245,12 +336,14 @@ function SymbolsTree:set_filter(kind)
   self.filter_kind = kind or 0
   apply_filter(self)
   sync_selectbox_selection(self)
+  if self.floating or self:focused_control() == 2 then self:select_match(0) end
 end
 
 ---@param text string?
 function SymbolsTree:set_name_filter(text)
   self.filter_text = text or ""
   apply_filter(self)
+  if self.floating or self:focused_control() == 2 then self:select_match(0) end
 end
 
 ---Save document-local filters and selection before changing the panel's owner.
@@ -266,15 +359,16 @@ function SymbolsTree:save_state()
   self.current_doc.lsp_symbols_state = state
 end
 
----Clear the panel's document, optionally only if it still owns the request.
----@param doc_check? core.doc
-function SymbolsTree:clear_current_doc(doc_check)
-  if doc_check and doc_check ~= self.current_doc then return end
+---Release the current document and its rows without discarding its cache.
+function SymbolsTree:clear_current_doc()
   self:save_state()
+  self.tree:clear()
+  self.symbols_loaded = false
   self.current_doc = nil
   self.current_docview = nil
   self.source_results = nil
   self.last_change_id = nil
+  self.scheduled_request = nil
 end
 
 ---Enable or disable auto hiding the tree when no symbols are available.
@@ -286,7 +380,6 @@ function SymbolsTree:set_auto_hide(enable)
     core.add_thread(function()
       while self.auto_hide do
         if not self:is_visible() then
-          self:clear_current_doc()
           self:update_symbols()
           if self.symbols_loaded then
             self:show()
@@ -309,14 +402,64 @@ function SymbolsTree:focused_control()
   then return 3 end
 end
 
----Move the selected row and keep it visible; zero reveals the current/first row.
+---Wrap through actual matches, skipping ancestors shown only for context.
+---@param tree widget.treelist
+---@param direction integer
+---@return lsp.symbols.item? item
+---@return number? y
+local function matching_row(tree, direction)
+  local first, first_y, previous, previous_y
+  for item, _, y in tree:each_item() do
+    if item.data and item.matched then
+      if direction == 0 or direction > 0 and previous == tree.selected_item then
+        return item, y
+      end
+      if direction < 0 and item == tree.selected_item and previous then
+        return previous, previous_y
+      end
+      if not first then first, first_y = item, y end
+      previous, previous_y = item, y
+    end
+  end
+  if direction < 0 then return previous, previous_y end
+  return first, first_y
+end
+
+---TreeList reports screen coordinates, including the popup's vertical offset.
+---@param tree widget.treelist
+---@param item? widget.treelist.item
+---@param y? number
+---@param instant? boolean
+local function reveal_row(tree, item, y, instant)
+  tree:set_selection(item)
+  if item and y then
+    local top = y - tree.position.y
+    local bottom = top + tree:get_item_height()
+    local offset = math.min(0, top) + math.max(0, bottom - tree.size.y)
+    tree.scroll.to.y = math.max(0, tree.scroll.y + offset)
+    if instant then tree.scroll.y = tree.scroll.to.y end
+  end
+  core.redraw = true
+end
+
+---Select the first match after a filter change or move between matches.
+---@param direction integer
+function SymbolsTree:select_match(direction)
+  local tree = self.tree
+  if direction == 0 then
+    tree.scroll.x, tree.scroll.to.x = 0, 0
+    tree.scroll.y, tree.scroll.to.y = 0, 0
+  end
+  local item, y = matching_row(tree, direction)
+  reveal_row(tree, item, y, true)
+end
+
+---Move the selected row and keep it visible. Zero reveals the current/first row.
 ---@param direction integer
 ---@param instant? boolean Cancel scroll animation and reveal the row immediately
 function SymbolsTree:select_symbol(direction, instant)
-  if instant then self.tree.scroll.to.y = self.tree.scroll.y end
   local item, _, y = self.tree:get_item(self.tree.selected_item, direction)
-  if item and item.data then self.tree:set_selection(item, y, false, instant) end
-  core.redraw = true
+  if item and item.data then reveal_row(self.tree, item, y, instant) end
 end
 
 ---Close the kind popup without applying its highlighted, uncommitted option.
@@ -335,6 +478,9 @@ function SymbolsTree:focus_control(control)
     self:select_symbol(0)
   else
     self:swap_active_child(control == 2 and self.textbox or self.selectbox)
+    if control == 2 and (not self.tree.selected_item or not self.tree.selected_item.matched) then
+      self:select_match(0)
+    end
   end
   core.redraw = true
 end
@@ -346,18 +492,43 @@ function SymbolsTree:cycle_focus(direction)
 end
 
 ---Show and focus this panel while retaining the source editor document.
-function SymbolsTree:focus()
+---@param control? integer Defaults to the symbol rows
+function SymbolsTree:focus(control)
   local doc, view = self:get_active_doc()
   if not doc or not doc.lsp_open then return end
+  if not doc.lsp_symbols then
+    if not Lsp then Lsp = require "plugins.lsp" end
+    local server, reason = Lsp.get_document_symbol_server(doc)
+    if not server then
+      core.log("[LSP] " .. reason)
+      return
+    end
+    -- The docked panel can still display pre-edit rows during its debounce.
+    -- Never offer those stale jump targets to an explicit search.
+    if self.current_doc == doc and self.source_results then self:clear_current_doc() end
+  end
+  if self.floating then
+    self.floating_options.owner = view
+    self.floating_previous_focus = view
+  end
   self.current_docview = view
   self:show()
-  self:update_symbols()
-  self:focus_control(1)
+  if self.floating then
+    self.selectbox:update_size_position()
+    self:update_floating()
+  end
+  -- Lay out the rows before revealing a cached selection.
+  self:update(true)
+  self:focus_control(control or 1)
+  if control == 2 then
+    self.textbox.textview.doc:set_selection(1, math.huge, 1, 1)
+  end
 end
 
 ---Return to the source document without navigating or changing panel contents.
 function SymbolsTree:unfocus()
   self:close_kinds()
+  if self.floating then return self:hide() end
   self:swap_active_child()
   if self.current_docview then
     local node = core.root_view.root_node:get_node_for_view(self.current_docview)
@@ -403,18 +574,18 @@ end
 function SymbolsTree:goto_symbol(item)
   item = item or self.tree.selected_item
   if not item or not item.data then return end
+  local doc = self.current_doc
+  self:unfocus()
   if item.data.uri then
     if not Lsp then Lsp = require "plugins.lsp" end
     Lsp.goto_location({ uri = item.data.uri, range = item.data.range })
     return
   end
-  if not self.current_doc then return end
-  local line1, col1 = util.toselection(item.data.range, self.current_doc)
+  if not doc then return end
+  local line1, col1 = util.toselection(item.data.range, doc)
 
   core.try(function()
-    local dv = core.root_view:open_doc(
-      core.open_doc(self.current_doc.abs_filename)
-    )
+    local dv = core.root_view:open_doc(doc)
     core.root_view.root_node:update_layout()
     dv.doc:set_selection(line1, col1, line1, col1)
     dv:scroll_to_line(line1, false, true)
@@ -423,7 +594,8 @@ end
 
 ---Update the tree items each time a different docview is focused or
 ---currently focused related doc is edited.
-function SymbolsTree:update_symbols()
+---@param immediate? boolean Skip the edit debounce when explicitly opened
+function SymbolsTree:update_symbols(immediate)
   local doc, view = self:get_active_doc()
 
   if not doc or not doc.lsp_open then
@@ -439,12 +611,8 @@ function SymbolsTree:update_symbols()
     then
       if #self.tree.items < 1 or self.tree.items[1].name ~= "no-symbols" then
         self:clear_current_doc()
-        self.tree.items = {
-          {name = "no-symbols", label = "No Symbols Found"}
-        }
         self.filter_kind = 0
-        reset_selectbox(self)
-        self.symbols_loaded = false
+        self:set_results({})
       end
       if self.auto_hide then
         self:hide()
@@ -457,6 +625,7 @@ function SymbolsTree:update_symbols()
   if doc ~= self.current_doc then
     self:save_state()
     self.current_doc = doc
+    self.scheduled_request = nil
     self.source_results = nil
     self.tree:clear()
     self.tree.scroll.x, self.tree.scroll.to.x = 0, 0
@@ -478,102 +647,89 @@ function SymbolsTree:update_symbols()
     reset_selectbox(self)
     self.last_change_id = nil
   end
+  local pending = self.fetching_docs[doc]
+  if pending and pending.stopped then
+    self.fetching_docs[doc] = nil
+    self.last_change_id = nil
+  end
+  if self.scheduled_request then
+    if immediate then self.scheduled_request() end
+    return
+  end
   if doc:get_change_id() == self.last_change_id then return end
   self.last_change_id = doc:get_change_id()
 
-  if self.fetching_docs[doc.abs_filename] then return end
-
+  if self.fetching_docs[doc] then return end
   if not Lsp then Lsp = require "plugins.lsp" end
 
-  self.fetching_docs[doc.abs_filename] = true
+  -- Keep the owner while waiting, even when focus is in the filter.
+  local function retry()
+    self.fetching_docs[doc] = nil
+    if self.current_doc == doc then self.last_change_id = nil end
+    if core.request_update then core.request_update() end
+  end
 
-  local last_change_id = self.last_change_id
+  local function request()
+    self.scheduled_request = nil
+    if self.current_doc ~= doc or #core.get_views_referencing_doc(doc) == 0 then return end
+    local change_id = doc:get_change_id()
+    self.last_change_id = change_id
+    local server = Lsp.get_document_symbol_server(doc)
+    if not server then return retry() end
+    self.fetching_docs[doc] = server
+    -- Requests are deduplicated per document. Overwriting by method would
+    -- discard another document's callback while its request is pending.
+    local pushed = server:push_request("textDocument/documentSymbol", {
+      params = { textDocument = { uri = util.touri(doc.abs_filename) } },
+      callback = function(_, response)
+        if doc:get_change_id() ~= change_id then return retry() end
+        self.fetching_docs[doc] = nil
+        if not doc.lsp_open or #core.get_views_referencing_doc(doc) == 0 then return end
+        ---@cast response.result lsp.plugin.symbollist?
+        doc.lsp_symbols = response.result
+        if doc == self.current_doc then
+          self:set_results(response.result or {})
+          core.redraw = true
+        end
+      end,
+      on_expired = retry
+    })
+    if not pushed then retry() end
+  end
+
+  if immediate then return request() end
+  self.scheduled_request = request
   core.add_thread(function()
-    coroutine.yield(1)
-    while last_change_id ~= doc:get_change_id() do
-      last_change_id = doc:get_change_id()
+    local change_id
+    repeat
+      change_id = doc:get_change_id()
       coroutine.yield(1)
-    end
-    if self.current_doc ~= doc or #core.get_views_referencing_doc(doc) == 0 then
-      self.fetching_docs[doc.abs_filename] = nil
-      return
-    end
-    self.last_change_id = last_change_id
-    local pushed = false
-    for _, name in pairs(Lsp.get_active_servers(doc.filename, true)) do
-      local server = Lsp.servers_running[name]
-      if server.capabilities.documentSymbolProvider then
-        pushed = server:push_request('textDocument/documentSymbol', {
-          overwrite = true,
-          params = {
-            textDocument = {
-              uri = util.touri(doc.abs_filename),
-            }
-          },
-          callback = function(server, response)
-            self.fetching_docs[doc.abs_filename] = nil
-            if doc:get_change_id() ~= last_change_id then
-              if self.current_doc == doc then self.last_change_id = nil end
-              if core.request_update then core.request_update() end
-              return
-            end
-            if #core.get_views_referencing_doc(doc) == 0 then return end
-            local active = doc == self.current_doc
-            if response.result and #response.result > 0 then
-              if active then
-                self:set_results(response.result)
-              end
-              doc.lsp_symbols = response.result
-            elseif active then
-              self.source_results = nil
-              self.tree.items = {
-                {name = "no-symbols", label = "No Symbols Found"}
-              }
-              self.filter_kind = 0
-              reset_selectbox(self)
-              self.symbols_loaded = false
-            end
-            if active then core.redraw = true end
-          end,
-          on_expired = function()
-            -- retry if request expired without response
-            self:clear_current_doc(doc)
-            self.fetching_docs[doc.abs_filename] = nil
-            if core.request_update then core.request_update() end
-          end
-        })
-        break
-      end
-    end
-    if not pushed then
-      self:clear_current_doc(doc)
-      self.fetching_docs[doc.abs_filename] = nil
-      if core.request_update then core.request_update() end
-    end
+      if self.scheduled_request ~= request then return end
+    until change_id == doc:get_change_id()
+    request()
   end)
 end
 
-function SymbolsTree:update()
+---@param immediate? boolean
+function SymbolsTree:update(immediate)
   if self.order ~= (config.plugins.lsp.symbols_order or "document")
     or self.expand_all ~= (config.plugins.lsp.symbolstree_expand_all == true)
   then self:refresh_settings() end
   self.selectbox.border.color = self:focused_control() == 3 and style.caret or nil
-  self.textbox:set_size(self:get_width() - self.textbox.border.width * 2)
-  self.selectbox:set_size(self:get_width() - self.selectbox.border.width * 2)
+  self.textbox:set_size(self.size.x)
+  self.selectbox:set_size(self.size.x)
   self.textbox:update_size_position()
   self.selectbox:update_size_position()
 
   local textbox_height = self.textbox:get_height()
   local selectbox_height = self.selectbox:get_height()
   self.tree:set_position(0, 0)
-  self.tree:set_size(
-    self:get_width(),
-    self:get_height() - textbox_height - selectbox_height
-  )
-  self.textbox:set_position(0, self:get_height() - selectbox_height - textbox_height)
-  self.selectbox:set_position(0, self:get_height() - selectbox_height)
+  local tree_height = math.max(0, self.size.y - textbox_height - selectbox_height)
+  self.tree:set_size(self.size.x, tree_height)
+  self.textbox:set_position(0, tree_height)
+  self.selectbox:set_position(0, tree_height + textbox_height)
   if not SymbolsTree.super.update(self) then return false end
-  if self:is_visible() then self:update_symbols() end
+  if self:is_visible() then self:update_symbols(immediate) end
   return true
 end
 
@@ -605,21 +761,30 @@ local function open_kinds()
 end
 
 command.add(focused_rows, {
-  ["lsp-symbols-tree:select-previous"] = function(view)
-    view:select_symbol(-1)
-  end,
-
-  ["lsp-symbols-tree:select-next"] = function(view)
-    view:select_symbol(1)
-  end,
-
   ["lsp-symbols-tree:toggle-expand"] = function(view)
     view.tree:toggle_expand()
-  end,
-
-  ["lsp-symbols-tree:open-selected"] = function(view)
-    view:goto_symbol()
   end
+})
+
+local function focused_search()
+  local found, view = focused_panel()
+  if not found then return false end
+  local control = view:focused_control()
+  return control == 1 or control == 2, view
+end
+
+local function move_selection(view, step)
+  if view:focused_control() == 2 then
+    view:select_match(step)
+  else
+    view:select_symbol(step)
+  end
+end
+
+command.add(focused_search, {
+  ["lsp-symbols-tree:select-previous"] = function(view) move_selection(view, -1) end,
+  ["lsp-symbols-tree:select-next"] = function(view) move_selection(view, 1) end,
+  ["lsp-symbols-tree:open-selected"] = function(view) view:goto_symbol() end
 })
 
 command.add(focused_panel, {
@@ -649,6 +814,7 @@ keymap.add {
   ["left"]               = "lsp-symbols-tree:toggle-expand",
   ["right"]              = "lsp-symbols-tree:toggle-expand",
   ["return"]             = { "lsp-symbols-tree:choose-kind", "lsp-symbols-tree:open-selected" },
+  ["keypad enter"]       = { "lsp-symbols-tree:choose-kind", "lsp-symbols-tree:open-selected" },
   ["space"]              = "lsp-symbols-tree:choose-kind",
   ["escape"]             = { "lsp-symbols-tree:cancel-kind", "lsp-symbols-tree:unfocus" }
 }

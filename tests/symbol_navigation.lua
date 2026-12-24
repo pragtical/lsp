@@ -6,6 +6,7 @@ local keymap = require "core.keymap"
 local Doc = require "core.doc"
 local RootView = require "core.rootview"
 local CommandView = require "core.commandview"
+local StatusView = require "core.statusview"
 local autocomplete = require "plugins.autocomplete"
 local lsp = require "plugins.lsp"
 local SymbolsTree = require "plugins.lsp.ui.symbolstree"
@@ -56,23 +57,22 @@ local function visible(tree)
   return names
 end
 
-local function open_picker(context, query)
-  lsp.request_document_symbols(context.doc)
-  respond(context)
-  if query then context.picker:set_text(query); context.picker:update_suggestions() end
-  context.picker:update()
-  return context.picker
+local function show_floating(context)
+  context.tree:set_visibility("floating")
+  local alt = keymap.modkeys.alt
+  keymap.modkeys.alt = true
+  local ok, handled = pcall(press, "s")
+  keymap.modkeys.alt = alt
+  assert(ok, handled)
+  test.ok(handled)
+  context.root:update()
+  return context.tree
 end
 
-local function visual_picker_items(picker)
-  local rows = {}
-  for index, item in ipairs(picker.suggestions) do
-    rows[#rows + 1] = { row = picker:get_suggestion_row(index), name = item.text }
-  end
-  table.sort(rows, function(a, b) return a.row < b.row end)
-  local names = {}
-  for _, row in ipairs(rows) do names[#names + 1] = row.name end
-  return names
+local function click(root, x, y)
+  root:on_mouse_moved(x, y, 0, 0)
+  root:on_mouse_pressed("left", x, y, 1)
+  root:on_mouse_released("left", x, y)
 end
 
 local function switch_document(context, doc)
@@ -100,7 +100,7 @@ local function select_deep(context)
   return context.tree.tree.selected_item.source
 end
 
-test.describe("Document symbol keyboard and picker integration", function()
+test.describe("Document symbol tree integration", function()
   test.before_each(function(context)
     context.saved = {
       root = core.root_view, active = core.active_view, last = core.last_active_view,
@@ -108,7 +108,7 @@ test.describe("Document symbol keyboard and picker integration", function()
       tree = lsp.symbols_tree, servers = lsp.servers, running = lsp.servers_running,
       order = config.plugins.lsp.symbols_order, expand = config.plugins.lsp.symbolstree_expand_all,
       visibility = config.plugins.lsp.symbolstree_visibility,
-      transitions = config.transitions, position = config.commandview_position,
+      transitions = config.transitions,
       thread = core.add_thread, cwd = system.getcwd(),
       clip = core.clip_rect_stack,
       window = { system.get_window_size(core.window) }
@@ -118,7 +118,7 @@ test.describe("Document symbol keyboard and picker integration", function()
     config.plugins.lsp.symbols_order = "document"
     config.plugins.lsp.symbolstree_expand_all = false
     config.plugins.lsp.symbolstree_visibility = "show"
-    config.transitions, config.commandview_position = false, "bottom"
+    config.transitions = false
     system.set_window_size(core.window, 900, 600, 0, 0)
     context.tasks, context.requests = {}, {}
     core.add_thread = function(fn)
@@ -178,7 +178,7 @@ test.describe("Document symbol keyboard and picker integration", function()
     config.plugins.lsp.symbols_order = saved.order
     config.plugins.lsp.symbolstree_expand_all = saved.expand
     config.plugins.lsp.symbolstree_visibility = saved.visibility
-    config.transitions, config.commandview_position = saved.transitions, saved.position
+    config.transitions = saved.transitions
     system.set_window_size(core.window, table.unpack(saved.window))
     system.chdir(saved.cwd)
   end)
@@ -206,7 +206,6 @@ test.describe("Document symbol keyboard and picker integration", function()
 
   test.test("Tab cycles all controls and Shift+Tab reverses them", function(context)
     context.tree:focus()
-    local selected = context.tree.tree.selected_item
     test.ok(press("tab"))
     test.equal(core.active_view, context.tree.textbox.textview)
     context.tree.textbox:set_text("early")
@@ -215,7 +214,7 @@ test.describe("Document symbol keyboard and picker integration", function()
     test.ok(press("tab"))
     test.equal(core.active_view, context.tree)
     test.equal(context.tree.textbox:get_text(), "early")
-    test.equal(context.tree.tree.selected_item, selected)
+    test.equal(context.tree.tree.selected_item.name, "early")
     press("tab", true)
     test.equal(core.active_view, context.tree.selectbox)
     press("tab", true)
@@ -334,7 +333,8 @@ test.describe("Document symbol keyboard and picker integration", function()
     context.tree:focus_control(2)
     context.tree.textbox:set_text("early")
     context.tree:set_filter(8)
-    local selected = context.tree.tree.items[1].source
+    local selected = context.tree.tree.selected_item.source
+    test.equal(selected.name, "early")
     config.plugins.lsp.symbols_order = "name"
     context.tree:refresh_settings()
     test.equal(core.active_view, context.tree.textbox.textview)
@@ -696,109 +696,338 @@ test.describe("Document symbol keyboard and picker integration", function()
     test.equal(core.active_view, context.tree)
   end)
 
-  for _, position in ipairs({ "bottom", "top", "center" }) do
-    test.test("picker visual document order in " .. position .. " placement", function(context)
-      config.commandview_position = position
-      local picker = open_picker(context)
-      test.same(visual_picker_items(picker), {
-        "Parent", "Parent/early", "Parent/late", "Parent/late/deep", "middle", "zeta"
-      })
-      test.equal(picker.suggestions[picker.suggestion_idx].text, "Parent")
-      test.ok(picker.state.draw_text)
-    end)
-
-    test.test("native picker rendering includes kind glyphs in " .. position, function(context)
-      config.commandview_position = position
-      config.plugins.lsp.symbolstree_expand_all = true
-      context.tree:focus()
-      core.set_active_view(context.view)
-      local picker = open_picker(context)
-      local draw = picker.state.draw_text
-      local glyphs = {}
-      picker.state.draw_text = function(item, font, color, x, y, w, h)
-        draw(item, font, color, x, y, w, h)
-        local icon_font = context.tree.tree.icon_font
-        glyphs[#glyphs + 1] = {
-          x = math.floor(x), y = math.floor(y + (h - icon_font:get_height()) / 2),
-          w = math.ceil(icon_font:get_width(item.symbol.icon)), h = icon_font:get_height(),
-          name = item.symbol.tooltip
-        }
-      end
-      for _ = 1, 3 do
-        context.root:update()
-        glyphs = {}
-        renderer.begin_frame(core.window)
-        core.clip_rect_stack = { { 0, 0, 900, 600 } }
-        renderer.set_clip_rect(0, 0, 900, 600)
-        context.root:draw()
-        renderer.end_frame()
-      end
-      local capture = renderer.to_canvas(core.window, 0, 0, 900, 600)
-      test.ok(capture:save_image("/tmp/lsp-symbols-" .. position .. ".png"))
-      test.equal(#glyphs, #picker.suggestions)
-      local unknown = false
-      for _, glyph in ipairs(glyphs) do
-        test.ok(glyph.w > 0 and glyph.h > 0)
-        local pixels = capture:copy(glyph.x, glyph.y, glyph.w, glyph.h):get_pixels()
-        local base, ink = pixels:sub(1, 4), false
-        for index = 1, #pixels, 4 do
-          if pixels:sub(index, index + 3) ~= base then ink = true; break end
-        end
-        test.ok(ink, glyph.name .. " icon rendered blank")
-        unknown = unknown or glyph.name == "Unknown"
-      end
-      test.ok(unknown)
-    end)
-  end
-
-  test.test("picker and tree share hierarchical fuzzy ordering and ancestor context", function(context)
-    config.plugins.lsp.symbols_order = "fuzzy"
-    context.tree:focus()
-    context.tree.textbox:set_text("deep")
-    core.set_active_view(context.view)
-    local picker = open_picker(context, "deep")
-    test.same(visual_picker_items(picker), { "Parent", "Parent/late", "Parent/late/deep" })
-    test.same(visible(context.tree.tree), { "Parent", "late", "deep" })
+  test.test("Alt+S focuses the floating filter and uses the document cache", function(context)
+    config.plugins.lsp.symbolstree_expand_all = true
+    local panel = show_floating(context)
+    test.ok(panel.floating_visible)
+    test.is_nil(context.root.root_node:get_node_for_view(panel))
+    test.ok(panel.floating_options.owner == context.view)
+    test.ok(core.active_view == panel.textbox.textview)
+    test.not_ok(context.picker:is_open())
+    test.equal(#context.requests, 0)
+    test.same(visible(panel.tree), { "Parent", "early", "late", "deep", "middle", "zeta" })
+    test.equal(panel.tree.selected_item.name, "Parent")
+    test.equal(panel.textbox:get_bottom(), panel.selectbox:get_position().y)
+    test.equal(panel.selectbox:get_bottom(), panel.size.y)
+    local x, y, w, h = panel:get_floating_bounds()
+    test.ok(math.abs(2 * x + w - context.root.size.x) <= 1)
+    test.ok(math.abs(2 * y + h - context.root.size.y) <= 1)
+    context.root:on_text_input("Parent/late/deep")
+    test.equal(panel.tree.selected_item.name, "deep")
+    test.equal(panel:get_height(), h)
+    test.ok(press("return"))
+    test.not_ok(panel:is_visible())
+    test.ok(core.active_view == context.view)
+    test.equal(context.doc:get_selection(), 7)
+    test.ok(command.perform("lsp:view-document-symbols"))
+    test.equal(panel.textbox:get_text(), "Parent/late/deep")
+    context.root:on_text_input("unmatched")
+    test.equal(panel.textbox:get_text(), "unmatched")
+    test.ok(press("down"))
+    test.is_nil(panel.tree.selected_item)
+    test.ok(press("return"))
+    test.ok(core.active_view == panel.textbox.textview)
+    test.ok(press("escape"))
+    test.not_ok(panel.floating_visible)
+    test.ok(core.active_view == context.view)
+    test.equal(context.doc:get_selection(), 7)
   end)
 
-  test.test("picker and tree share alphabetical sibling ordering", function(context)
+  test.test("floating symbols start at the top and wrap while typing", function(context)
+    context.doc.lsp_symbols = {}
+    for index = 1, 60 do context.doc.lsp_symbols[index] = symbol("symbol_" .. index, index) end
+    context.doc:set_selection(80, 4)
+    local panel = show_floating(context)
+    local tree = panel.tree
+    test.equal(tree.selected_item.name, "symbol_1")
+    test.equal(tree.scroll.y, 0)
+    test.equal(tree.scroll.to.y, 0)
+    test.ok(press("up"))
+    test.equal(tree.selected_item.name, "symbol_60")
+    test.ok(tree.scroll.y > 0)
+    test.ok(press("down"))
+    test.equal(tree.selected_item.name, "symbol_1")
+    context.root:on_text_input("symbol_5")
+    test.equal(tree.scroll.y, 0)
+    test.equal(tree.selected_item.name, "symbol_5")
+    test.ok(press("down"))
+    test.equal(tree.selected_item.name, "symbol_15")
+    test.ok(core.active_view == panel.textbox.textview)
+    test.ok(press("escape"))
+    test.equal(context.doc:get_selection(), 80)
+    show_floating(context)
+    test.equal(tree.selected_item.name, "symbol_5")
+    test.equal(tree.scroll.to.y, 0)
+  end)
+
+  test.test("search skips context rows and waits for one in-flight request", function(context)
+    context.doc.lsp_symbols = nil
+    config.plugins.lsp.symbols_order = "fuzzy"
+    local panel = show_floating(context)
+    test.equal(#context.requests, 1)
+    test.equal(panel.tree.items[1].name, "loading")
+    context.root:on_text_input("deep")
+    test.ok(press("return"))
+    test.ok(panel.floating_visible)
+    context.root:update()
+    test.equal(#context.requests, 1)
+    respond(context)
+    test.same(visible(panel.tree), { "Parent", "late", "deep" })
+    test.equal(panel.tree.selected_item.name, "deep")
+    test.ok(press("up"))
+    test.equal(panel.tree.selected_item.name, "deep")
+    test.ok(press("down"))
+    test.equal(panel.tree.selected_item.name, "deep")
+    test.ok(press("keypad enter"))
+    test.ok(core.active_view == context.view)
+    test.equal(context.doc:get_selection(), 7)
+  end)
+
+  test.test("Alt+S in the right panel flushes pending edits without stale targets", function(context)
+    context.doc:insert(1, 1, "changed")
+    context.tree:update_symbols()
+    test.equal(#context.requests, 0)
+    test.ok(command.perform("lsp:view-document-symbols"))
+    test.equal(#context.requests, 1)
+    test.is_nil(context.tree.tree.selected_item)
+    test.ok(press("return"))
+    test.ok(core.active_view == context.tree.textbox.textview)
+    respond(context, nil, { symbol("updated", 9) })
+    tasks(context)
+    test.equal(#context.requests, 1)
+    test.equal(context.tree.tree.selected_item.name, "updated")
+    test.ok(press("return"))
+    test.equal(context.doc:get_selection(), 10)
+  end)
+
+  test.test("a stopped server cannot block requests when the popup reopens", function(context)
+    context.doc.lsp_symbols = nil
+    local panel = show_floating(context)
+    test.equal(#context.requests, 1)
+    test.ok(press("escape"))
+    context.server.stopped = true
+    lsp.servers_running.symbols_test = {
+      initialized = true,
+      capabilities = context.server.capabilities,
+      push_request = context.server.push_request
+    }
+    show_floating(context)
+    test.equal(#context.requests, 2)
+    respond(context, 2)
+    test.equal(panel.tree.selected_item.name, "Parent")
+  end)
+
+  test.test("auto mode waits for results before showing the right panel", function(context)
+    context.doc.lsp_symbols = nil
+    context.tree:set_visibility("auto")
+    local poll = context.tasks[#context.tasks]
+    assert(coroutine.resume(poll))
+    local request = context.tasks[#context.tasks]
+    assert(coroutine.resume(request))
+    assert(coroutine.resume(poll))
+    assert(coroutine.resume(request))
+    test.equal(#context.requests, 1)
+    test.not_ok(context.tree:is_visible())
+    respond(context)
+    assert(coroutine.resume(poll))
+    test.ok(context.tree:is_visible())
+    test.ok(core.active_view == context.view)
+    context.tree:set_visibility("floating")
+    tasks(context)
+    test.not_ok(context.tree:is_visible())
+  end)
+
+  test.test("dismissed requests cache results without reopening the popup", function(context)
+    context.doc.lsp_symbols = nil
+    local panel = show_floating(context)
+    local x, y = panel:get_floating_bounds()
+    context.root:dismiss_floating_outside("press", "left", x - 2, y)
+    test.not_ok(panel:is_visible())
+    test.ok(core.active_view == context.view)
+    respond(context)
+    test.is_nil(panel.current_doc)
+    test.not_ok(panel.floating_visible)
+    show_floating(context)
+    test.equal(#context.requests, 1)
+    test.equal(panel.tree.selected_item.name, "Parent")
+    test.ok(press("escape"))
+    context.doc:insert(1, 1, "changed")
+    show_floating(context)
+    test.equal(#context.requests, 2)
+    respond(context, nil, {})
+    test.is_nil(panel.tree.selected_item)
+    test.ok(press("return"))
+    test.ok(panel.floating_visible)
+  end)
+
+  test.test("switching tabs cannot overwrite a pending request for another document", function(context)
+    context.doc.lsp_symbols = nil
+    local panel = show_floating(context)
+    local other = other_document(context)
+    local other_view = context.root:open_doc(other)
+    context.root:update()
+    test.not_ok(panel.floating_visible)
+    test.is_nil(panel.current_doc)
+    test.ok(core.active_view == other_view)
+    show_floating(context)
+    test.equal(#context.requests, 2)
+    test.not_ok(context.requests[2].overwrite)
+    respond(context, 1)
+    test.ok(context.doc.lsp_symbols == context.results)
+    test.equal(panel.tree.items[1].name, "loading")
+    respond(context, 2, { symbol("other", 0) })
+    test.equal(panel.tree.selected_item.name, "other")
+    test.ok(press("escape"))
+    test.ok(core.active_view == other_view)
+  end)
+
+  test.test("unsupported servers leave the document focused and the status icon hidden", function(context)
+    context.doc.lsp_symbols = nil
+    context.server.capabilities.documentSymbolProvider = false
+    local panel = show_floating(context)
+    test.not_ok(core.status_view:get_item("lsp:symbols"):predicate())
+    test.not_ok(panel.floating_visible)
+    test.ok(core.active_view == context.view)
+    test.equal(#context.requests, 0)
+  end)
+
+  test.test("filter navigation preserves duplicate names and their separate targets", function(context)
+    context.doc.lsp_symbols = { symbol("same", 3), symbol("same", 9) }
+    local panel = show_floating(context)
+    context.root:on_text_input("same")
+    test.ok(press("down"))
+    test.equal(panel.tree.selected_item.data.range.start.line, 9)
+    test.ok(press("return"))
+    test.equal(context.doc:get_selection(), 10)
+  end)
+
+  test.test("flat symbol locations restore focus and jump to the target", function(context)
+    context.doc.lsp_symbols = {
+      { name = "flat", kind = 12, location = {
+        uri = "file://" .. context.doc.abs_filename, range = symbol("flat", 5).range
+      } }
+    }
+    local panel = show_floating(context)
+    test.ok(press("return"))
+    test.not_ok(panel.floating_visible)
+    test.ok(core.active_view == context.view)
+    test.equal(context.doc:get_selection(), 6)
+  end)
+
+  test.test("the status icon tracks bindings and opens the floating tree by mouse", function(context)
+    local item = core.status_view:get_item("lsp:symbols")
+    test.not_ok(item:predicate())
+    local panel = context.tree
+    panel:set_visibility("floating")
+    test.ok(item:predicate())
+    test.equal(item.command, "lsp:view-document-symbols")
+    local binding = keymap.get_binding(item.command)
+    test.ok(#item:get_item() > 0)
+    test.contains(item.tooltip, binding)
+    keymap.unbind(binding, item.command)
+    item:get_item()
+    local unbound = item.tooltip
+    keymap.add { ["shift+f9"] = item.command }
+    item:get_item()
+    local remapped = item.tooltip
+    keymap.unbind("shift+f9", item.command)
+    keymap.add { [binding] = item.command }
+    test.equal(unbound, "Document Symbols")
+    test.contains(remapped, "shift+f9")
+
+    local bar = StatusView()
+    bar.items = { item }
+    context.root.root_node:get_node_for_view(context.view):split("down", bar, { y = true })
+    core.set_active_view(context.view)
+    context.root:update()
+    context.root:update()
+    bar:update_active_items()
+    local x, width = bar:get_item_visible_area(item)
+    test.ok(width > 0)
+    click(context.root, x + width / 2, bar.position.y + bar.size.y / 2)
+    test.ok(core.active_view == panel.textbox.textview)
+    context.root:update()
+    local kinds = panel.selectbox
+    click(context.root, kinds.position.x + 10, kinds.position.y + 5)
+    test.ok(kinds.list_container:is_visible())
+    test.ok(press("escape"))
+    test.not_ok(kinds.list_container:is_visible())
+    test.ok(panel.floating_visible)
+    for row, left, top, w, h in panel.tree:each_item() do
+      if row.name == "middle" then
+        click(context.root, left + w / 2, top + h / 2)
+        break
+      end
+    end
+    test.not_ok(panel:is_visible())
+    test.ok(core.active_view == context.view)
+    test.equal(context.doc:get_selection(), 11)
+  end)
+
+  test.test("floating and right panel settings switch without leaving extra splits", function(context)
+    local panel = show_floating(context)
+    local root = context.root.root_node
+    panel:set_visibility("show")
+    context.root:update()
+    test.not_ok(panel.floating)
+    test.ok(root:get_node_for_view(panel))
+    test.ok(panel:is_visible())
+    test.ok(core.active_view == context.view)
+    test.equal(panel.size.x, config.plugins.lsp.symbolstree_width)
+    panel:set_visibility("hide")
+    test.not_ok(panel:is_visible())
+    test.ok(command.perform("lsp:view-document-symbols"))
+    test.ok(core.active_view == panel.textbox.textview)
+    test.ok(press("escape"))
+    test.ok(panel:is_visible())
+    test.ok(command.perform("lsp:enable-symbols-tree-auto-hide"))
+    test.ok(panel.auto_hide)
+    panel:set_visibility("floating")
+    tasks(context)
+    test.not_ok(panel.auto_hide)
+    test.is_nil(root:get_node_for_view(panel))
+    test.not_ok(panel:is_visible())
+    test.ok(command.perform("lsp:toggle-symbols-tree"))
+    test.ok(panel.floating_visible)
+    test.ok(command.perform("lsp:toggle-symbols-tree"))
+    test.not_ok(panel:is_visible())
+    test.ok(core.active_view == context.view)
+  end)
+
+  test.test("floating tree preserves alphabetical grouping and renders kind icons", function(context)
     config.plugins.lsp.symbols_order = "name"
     config.plugins.lsp.symbolstree_expand_all = true
-    context.root:update()
-    context.tree:focus()
-    core.set_active_view(context.view)
-    local picker = open_picker(context)
-    test.same(visual_picker_items(picker), {
-      "middle", "Parent", "Parent/early", "Parent/late", "Parent/late/deep", "zeta"
-    })
-    test.same(visible(context.tree.tree), { "middle", "Parent", "early", "late", "deep", "zeta" })
-  end)
-
-  test.test("bottom picker reveals the first symbol in a long list", function(context)
-    context.results = {}
-    for index = 1, 50 do context.results[index] = symbol("symbol_" .. index, index) end
-    local picker = open_picker(context)
-    context.root:update()
-    context.root:update()
-    test.equal(picker.suggestions[picker.suggestion_idx].text, "symbol_1")
-    local _, _, _, height = picker:get_suggestions_bounds()
-    local row = picker:get_suggestion_row(picker.suggestion_idx)
-    local top = picker.suggestions_view.scroll.y
-    test.ok(row >= top and row + picker:get_suggestion_line_height() <= top + height)
-    press("down")
-    test.equal(picker.suggestions[picker.suggestion_idx].text, "symbol_2")
-    picker:set_text("symbol_5")
-    picker:update()
-    test.equal(picker.suggestions[picker.suggestion_idx].text, "symbol_5")
-  end)
-
-  test.test("picker duplicates keep separate navigation targets", function(context)
-    context.results = { symbol("same", 3), symbol("same", 9) }
-    local picker = open_picker(context)
-    local suggestions = picker.suggestions
-    test.equal(#suggestions, 2)
-    local chosen = suggestions[1]
-    picker.state.submit("", chosen)
-    test.equal(select(1, context.doc:get_selection()), chosen.symbol.data.range.start.line + 1)
+    local panel = show_floating(context)
+    test.same(visible(panel.tree), { "middle", "Parent", "early", "late", "deep", "zeta" })
+    local glyphs = {}
+    local draw = panel.tree.draw_item_icon
+    function panel.tree:draw_item_icon(item, active, hovered, x, y, w, h)
+      local font = self.icon_font
+      glyphs[#glyphs + 1] = {
+        x = math.floor(x), y = math.floor(y + (h - font:get_height()) / 2),
+        w = math.ceil(font:get_width(item.icon)), h = font:get_height(),
+        name = item.tooltip
+      }
+      return draw(self, item, active, hovered, x, y, w, h)
+    end
+    renderer.begin_frame(core.window)
+    core.clip_rect_stack = { { 0, 0, 900, 600 } }
+    renderer.set_clip_rect(0, 0, 900, 600)
+    context.root:draw()
+    renderer.end_frame()
+    local capture = renderer.to_canvas(core.window, 0, 0, 900, 600)
+    test.equal(#glyphs, 6)
+    local unknown = false
+    for _, glyph in ipairs(glyphs) do
+      test.ok(glyph.w > 0 and glyph.h > 0)
+      local pixels = capture:copy(glyph.x, glyph.y, glyph.w, glyph.h):get_pixels()
+      local base, ink = pixels:sub(1, 4), false
+      for index = 1, #pixels, 4 do
+        if pixels:sub(index, index + 3) ~= base then ink = true; break end
+      end
+      test.ok(ink, glyph.name .. " icon rendered blank")
+      unknown = unknown or glyph.name == "Unknown"
+    end
+    test.ok(unknown)
   end)
 end)

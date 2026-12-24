@@ -462,7 +462,7 @@ test.describe("SymbolsTree", function()
     tree:set_size(300, 240)
     tree:update()
 
-    test.equal(tree.textbox.placeholder, "filter")
+    test.equal(tree.textbox.placeholder, "Filter symbols or kinds")
     test.near(
       tree.selectbox.position.y,
       tree:get_height() - tree.selectbox:get_height(),

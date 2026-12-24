@@ -1,4 +1,4 @@
---- mod-version:3.11
+--- mod-version:3.14.0
 --
 -- LSP client for Pragtical
 -- @copyright Jefferson Gonzalez
@@ -129,8 +129,10 @@ local start_server_polling
 ---The amount of times per second to check for new server data.
 ---@field checks_per_second number
 ---Determines the default visibility of the symbols tree.
----@field symbolstree_visibility "show" | "hide" | "auto"
----Ordering shared by the document symbol picker and symbols tree.
+---@field symbolstree_visibility lsp.ui.symbolstree.visibility
+---Width of the docked symbols tree in pixels.
+---@field symbolstree_width number
+---Ordering of siblings in the document symbols tree.
 ---@field symbols_order "document" | "name" | "fuzzy"
 ---Expand all symbols tree branches whenever results are rebuilt.
 ---@field symbolstree_expand_all boolean
@@ -152,7 +154,7 @@ config.plugins.lsp = common.merge({
   more_yielding = false,
   checks_per_second = 25,
   autostart_server = true,
-  symbolstree_visibility = "auto",
+  symbolstree_visibility = "floating",
   symbolstree_width = 300 * SCALE,
   symbols_order = "document",
   symbolstree_expand_all = false,
@@ -276,7 +278,7 @@ config.plugins.lsp = common.merge({
     },
     {
       label = "Symbol Ordering",
-      description = "Ordering shared by the document symbol picker and symbols tree.",
+      description = "Ordering of siblings in the document symbols tree.",
       path = "symbols_order",
       type = "selection",
       default = "document",
@@ -300,28 +302,18 @@ config.plugins.lsp = common.merge({
       description = "Default visibility mode of the document symbols tree.",
       path = "symbolstree_visibility",
       type = "selection",
-      default = "auto",
+      default = "floating",
       values = {
-        { "Auto", "auto" },
-        { "Show", "show" },
-        { "Hide", "hide" },
+        { "Floating", "floating" },
+        { "Right Panel (Show)", "show" },
+        { "Right Panel (Hide)", "hide" },
+        { "Right Panel (Auto)", "auto" }
       },
-      on_apply = function(value)
-        if value == "auto" then
-          lsp.symbols_tree:set_auto_hide(true)
-        else
-          lsp.symbols_tree:set_auto_hide(false)
-          if value == "show" then
-            lsp.symbols_tree:show()
-          else
-            lsp.symbols_tree:hide()
-          end
-        end
-      end
+      on_apply = function(value) lsp.symbols_tree:set_visibility(value) end
     },
     {
       label = "Symbols Tree Width",
-      description = "Default width for the symbols tree pane.",
+      description = "Default width of the docked right panel.",
       path = "symbolstree_width",
       type = "number",
       default = 300 * SCALE,
@@ -332,7 +324,7 @@ config.plugins.lsp = common.merge({
         return value * SCALE
       end,
       on_apply = function(value)
-        lsp.symbols_tree:set_size(value)
+        if not lsp.symbols_tree.floating then lsp.symbols_tree:set_size(value) end
       end
     },
     {
@@ -2335,91 +2327,24 @@ function lsp.request_workspace_symbol(doc, symbol)
   end
 end
 
---- Request a list of symbols for the given document for easy document
--- navigation and displays them using core.command_view:enter()
-function lsp.request_document_symbols(doc)
-  if not doc.lsp_open then return end
-
-  local servers_found = false
-  local symbols_retrieved = false
-  for _, name in pairs(lsp.get_active_servers(doc.filename, true)) do
-    servers_found = true
+---Find the initialized server used by both forms of the document tree.
+---@param doc core.doc
+---@return lsp.server? server
+---@return string? reason
+function lsp.get_document_symbol_server(doc)
+  local names = lsp.get_active_servers(doc.filename, true)
+  for _, name in ipairs(names) do
     local server = lsp.servers_running[name]
-    if server.capabilities.documentSymbolProvider then
-      log(server, "Retrieving document symbols...")
-      local change_id = doc:get_change_id()
-      server:push_request('textDocument/documentSymbol', {
-        params = {
-          textDocument = {
-            uri = util.touri(core.project_absolute_path(doc.filename)),
-          }
-        },
-        callback = function(server, response)
-          if doc:get_change_id() ~= change_id
-            or #core.get_views_referencing_doc(doc) == 0
-          then return end
-          if response.result and #response.result > 0 then
-            ---@cast response.result lsp.plugin.symbollist
-            local items = symbols.build(response.result)
-            local picker = core.command_view
-            local reset_selection = false
-            core.command_view:enter("Find Symbol", {
-              typeahead = false,
-              submit = function(text, item)
-                if item then
-                  local data = item.symbol.data
-                  if not data.uri then
-                    local line1, col1 = util.toselection(data.range, doc)
-                    doc:set_selection(line1, col1, line1, col1)
-                  else
-                    lsp.goto_location({ uri = data.uri, range = data.range })
-                  end
-                end
-              end,
-              suggest = function(text)
-                symbols.order(items, config.plugins.lsp.symbols_order, text)
-                local flat = symbols.flatten(items, true)
-                local res = {}
-                -- Bottom prompts draw their input-order results from bottom to top.
-                local bottom = not picker.display_position or picker.display_position == "bottom"
-                for i = 1, #flat do
-                  local item = flat[bottom and #flat - i + 1 or i]
-                  res[i] = { text = item.path, info = item.tooltip, symbol = item }
-                end
-                reset_selection = true
-                return res
-              end,
-              on_select = function()
-                if reset_selection then
-                  reset_selection = false
-                  if picker.display_position == "bottom" then
-                    picker.suggestion_idx = #picker.suggestions
-                    picker.reveal_suggestion = true
-                  end
-                end
-              end,
-              draw_text = function(item, font, color, x, y, w, h)
-                local icon_font = lsp.symbols_tree.tree.icon_font
-                local kind = symbols.get_kind(item.symbol.data.type)
-                local icon_width = icon_font:get_width(kind.icon) + style.padding.x
-                renderer.draw_text(icon_font, kind.icon, x,
-                  common.round(y + (h - icon_font:get_height()) / 2),
-                  style.syntax[kind.color] or style.text)
-                common.draw_text(font, color, item.text, nil, x + icon_width, y, 0, h)
-              end
-            })
-          end
-        end
-      })
-      symbols_retrieved = true
-      break
-    end
+    if server.capabilities.documentSymbolProvider then return server end
   end
+  return nil, #names == 0 and "No server running" or "Document symbols not supported"
+end
 
-  if not servers_found then
-    core.log("[LSP] " .. "No server running")
-  elseif not symbols_retrieved then
-    core.log("[LSP] " .. "Document symbols not supported")
+---Search the active document using the tree's cached or pending symbols.
+---@param doc core.doc
+function lsp.request_document_symbols(doc)
+  if doc.lsp_open and doc == lsp.symbols_tree:get_active_doc() then
+    lsp.symbols_tree:focus(2)
   end
 end
 
@@ -2818,7 +2743,7 @@ local function add_change(doc, text, line1, col1, line2, col2)
 
   -- Even servers without synchronization use this to reject stale results.
   doc.lsp_version = (doc.lsp_version or 0) + 1
-  if doc.lsp_open and not lsp.symbols_tree:is_visible() then doc.lsp_symbols = nil end
+  if doc.lsp_open then doc.lsp_symbols = nil end
   local change
   for _, name in ipairs(servers) do
     local server = lsp.servers_running[name]
@@ -3149,20 +3074,24 @@ end
 -- Add Symbols Tree
 --
 lsp.symbols_tree = SymbolsTree()
-lsp.symbols_tree:hide()
-lsp.symbols_tree:set_size(config.plugins.lsp.symbolstree_width, 100)
-if config.plugins.lsp.symbolstree_visibility == "auto" then
-  lsp.symbols_tree:set_auto_hide(true)
-elseif config.plugins.lsp.symbolstree_visibility == "show" then
-  lsp.symbols_tree:set_auto_hide(false)
-  lsp.symbols_tree:show()
-else
-  lsp.symbols_tree:set_auto_hide(false)
-  lsp.symbols_tree:hide()
-end
+lsp.symbols_tree:set_visibility(config.plugins.lsp.symbolstree_visibility)
 
-local node = core.root_view:get_active_node()
-node:split("right", lsp.symbols_tree, {x = true}, true)
+core.status_view:add_item({
+  name = "lsp:symbols",
+  alignment = StatusView.Item.RIGHT,
+  predicate = function()
+    local view = get_active_docview()
+    return lsp.symbols_tree.floating and view and view.doc.lsp_open
+      and (view.doc.lsp_symbols ~= nil or lsp.get_document_symbol_server(view.doc) ~= nil)
+  end,
+  command = "lsp:view-document-symbols",
+  get_item = function(item)
+    local binding = keymap.get_binding(item.command)
+    item.tooltip = binding and "Document Symbols (" .. binding .. ")" or "Document Symbols"
+    local kind = symbols.get_kind(protocol.SymbolKind.Interface)
+    return { style.syntax[kind.color] or style.text, lsp.symbols_tree.tree.icon_font, kind.icon }
+  end
+})
 
 --
 -- Commands
@@ -3358,21 +3287,22 @@ command.add(nil, {
   end,
 
   ["lsp:toggle-symbols-tree"] = function()
-    lsp.symbols_tree:set_auto_hide(false)
-    lsp.symbols_tree:toggle_visible(true, false, true, {
+    local tree = lsp.symbols_tree
+    if tree.floating then
+      if tree:is_visible() then tree:hide() else tree:focus(2) end
+      return
+    end
+    tree:set_auto_hide(false)
+    if tree:focused_control() then tree:unfocus() end
+    tree:toggle_visible(true, false, true, {
       on_complete = function(widget)
-        if widget:is_visible() then
-          widget:clear_current_doc()
-        else
-          widget.items = {{name = "loading", label = "Loading..."}}
-          widget.symbols_loaded = false
-        end
+        if not widget:is_visible() then widget:clear_current_doc() end
       end
     })
   end,
 
   ["lsp:enable-symbols-tree-auto-hide"] = function()
-    lsp.symbols_tree:set_auto_hide(true)
+    lsp.symbols_tree:set_visibility("auto")
   end,
 
   ["lsp:stop-servers"] = function()

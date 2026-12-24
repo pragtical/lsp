@@ -7,6 +7,8 @@ optionally used to render diagnostic messages while you type so make sure to
 get it. Also, the [snippets] plugin is used to properly process the received
 autocompletions in the form of snippets, so grab that too.
 
+The floating symbols tree requires Pragtical 3.14.0 or later.
+
 To use, clone this project into the __lsp__ directory in your plugins
 folder. For example:
 
@@ -38,7 +40,7 @@ Stuff that is currently implemented:
 * Symbol renaming (**alt+r**)
 * Goto definition (**alt+d**)
 * Goto implementation (**alt+shift+d**)
-* View/jump to current document symbols (**alt+s**)
+* Search the current document's symbols in a floating tree (**alt+s**)
 * Find workspace symbols (**alt+shift+s**)
 * View/jump to symbol references (**alt+f**)
 * Request and apply code actions (**alt+c**)
@@ -48,7 +50,7 @@ Stuff that is currently implemented:
   (**alt+shift+e** to toggle)
 * List all documents with diagnostics (**ctrl+alt+e**)
 * Snippets processing using the [snippets] plugin
-* Current document symbols tree view (**alt+shift+\\**)
+* Toggle the symbols tree (**alt+shift+\\**)
 
 On editor versions with the application menu, LSP commands are also available
 under **Tools > Language Server**, using their command predicates and assigned
@@ -66,42 +68,34 @@ currently displays one replacement for all locations, even when they differ.
 
 ## Document Symbols
 
-The **alt+s** symbol picker and the symbols tree share the
-`config.plugins.lsp.symbols_order` setting:
+Press **Alt+S** or click the symbols icon in the status bar to open the
+floating tree. The icon appears when document symbols are available and
+its tooltip shows the current binding for `lsp:view-document-symbols`.
 
-* `"document"` (default): source order, keeping parents before their children.
-* `"name"`: alphabetical sibling order, keeping symbols grouped by parent.
-* `"fuzzy"`: document order until searching, then sibling branches ranked by
-  their best matching symbol. Both views retain matching symbols and ancestor
-  context in the same grouped order.
+The filter at the bottom has focus. Type a name, a path such as
+`MyClass/myMethod`, or a symbol kind. **Up/Down** cycles through matches
+while you type, skipping parents shown only for context. **Enter** or a
+click jumps to the symbol. **Escape** closes the popup without moving the
+caret. The tree remembers each document's filters and starts at the first
+match when reopened.
 
-The tree remembers each document's selected symbol, text filter, and kind filter
-alongside its cached symbols, restoring them when switching back to that document.
-The restored selection scrolls into view without animation.
+Use **Tab** and **Shift+Tab** to move between the rows, text filter, and
+kind dropdown. In the dropdown, **Enter** or **Space** opens the options,
+**Up/Down** highlights a kind, **Enter** applies it, and **Escape** cancels.
+To focus the rows directly, press **Ctrl+Alt+Shift+\\**. **Left/Right**
+toggles a branch when the rows have focus.
 
-The picker displays symbol-kind icons using the bundled symbols font. Symbol
-names, qualified paths, and kinds remain searchable.
+To dock the tree, change **Symbols Tree Visibility** in the LSP settings
+or set `config.plugins.lsp.symbolstree_visibility` to `"show"`, `"hide"`
+(initially hidden), or `"auto"` (show when symbols are available). In these
+modes **Alt+S** focuses the right panel's filter, **Escape** returns to the
+editor, and the panel remembers each document's selection. **Alt+Shift+\\**
+toggles the tree in either layout. Choose `"floating"` to restore the default.
 
-Use **Ctrl+Alt+Shift+\\** (**LSP: Focus Symbols Tree**,
-`lsp:focus-symbols-tree`) to show and focus the panel without using the mouse.
-
-Within the panel, **Tab** cycles through the symbol list, filter textbox, and
-kind dropdown; **Shift+Tab** reverses the cycle. In the symbol list, **Up/Down**
-select symbols, **Left/Right** toggle expansion, and **Enter** jumps to the
-selected symbol and returns to the editor.
-
-**Escape** (`lsp-symbols-tree:unfocus`) returns focus to the source document
-without moving its caret or hiding the panel.
-
-On the kind dropdown, **Enter** or **Space** opens the options, **Up/Down**
-highlights an option, **Enter** applies it, and **Escape** cancels. **Tab** closes
-the options without applying them and moves to the next control. After closing
-the options, another **Escape** returns to the document.
-
-Set `config.plugins.lsp.symbolstree_expand_all = true` to expand every branch
-when symbols are loaded or refreshed. Branches can still be collapsed manually;
-the next refresh reapplies the default. Both settings are available in the
-settings GUI.
+Set `config.plugins.lsp.symbols_order` to `"document"` (source order),
+`"name"` (alphabetical siblings), or `"fuzzy"` (rank branches by their
+best match while filtering). Set `config.plugins.lsp.symbolstree_expand_all`
+to `true` to expand every branch when results load or refresh.
 
 ## Server Questions
 
@@ -303,11 +297,15 @@ config.plugins.lsp.force_verbosity_off = false
 ---@type boolean
 config.plugins.lsp.more_yielding = false
 
----Determines the default visibility of the symbols tree (show, hide or auto).
----@type string
-config.plugins.lsp.symbolstree_visibility = "auto"
+---Choose the floating tree or a right panel with the given visibility.
+---@type "floating" | "show" | "hide" | "auto"
+config.plugins.lsp.symbolstree_visibility = "floating"
 
----Ordering shared by the document symbol picker and symbols tree.
+---Default width of the docked right panel.
+---@type number
+config.plugins.lsp.symbolstree_width = 300 * SCALE
+
+---Ordering of siblings in the document symbols tree.
 ---@type "document" | "name" | "fuzzy"
 config.plugins.lsp.symbols_order = "document"
 
